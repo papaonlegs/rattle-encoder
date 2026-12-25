@@ -1,0 +1,1119 @@
+//! Self-checking tests for rattle_encoder. Exits non-zero if anything fails.
+//!
+//!   cases                           the checks, on made-up weights
+//!   cases speed                     kernels, passes and the scan of stored vectors, timed
+//!   cases fwd LAYERS PIECES f|s N   the best of N passes of a made-up model
+//!   cases load MODEL                reads a model file and says how long it took
+//!   cases save MODEL LAYERS f|s     writes a made-up model of the published sizes
+//!   cases sum FILE                  how long the sum over a file's bytes takes
+//!   cases embed MODEL IDS OUT       a vector for each line of piece numbers in IDS
+
+#![targets("x86_64-linux")]
+
+use std::hint::black_box;
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+use std::string::String;
+use std::time::Instant;
+use std::vec::Vec;
+
+use rattle_encoder::file::{BLOCK, HEAD, Loader, sum_of};
+use rattle_encoder::inner;
+use rattle_encoder::kernels::{Scratch, at, dot, gelu, layer_norm, linear, linear_small, put, softmax};
+use rattle_encoder::model::{Dice, MAX_BYTES, plan};
+use rattle_encoder::scores::MAX_WIDTH;
+use rattle_encoder::{Damage, Model, Pooling, Shape, Tensors, Unfit, Unread, convert, cosines, from_bytes, half, made_up, pack, read, scores, to_bytes};
+
+#[derive(Drop)]
+struct Tally {
+    passed: u32,
+    failed: u32,
+}
+
+impl Tally {
+    #[unconfined]
+    fn check(&mut self, ok: bool, what: &str) {
+        println!("{} {}", if ok { "ok  " } else { "FAIL" }, what);
+        if ok {
+            self.passed = self.passed.saturating_add(1);
+        } else {
+            self.failed = self.failed.saturating_add(1);
+        }
+    }
+}
+
+fn near(a: f32, b: f32, by: f32) -> bool {
+    b.mul_add(-1.0f32, a).abs() <= by
+}
+
+fn all_near(a: &[f32], b: &[f32], by: f32) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (one, other) in a.iter().zip(b.iter()) {
+        if !near(*one, *other, by) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The bits of all numbers, mixed into one.
+fn mixed(xs: &[f32]) -> u32 {
+    let mut all = 0u32;
+    for one in xs.iter() {
+        all = all.rotate_left(5) ^ one.to_bits();
+    }
+    all
+}
+
+/// The cosine of the angle between two vectors, one product at a time.
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut both, mut mine, mut its) = (0.0f32, 0.0f32, 0.0f32);
+    for (one, other) in a.iter().zip(b.iter()) {
+        both = one.mul_add(*other, both);
+        mine = one.mul_add(*one, mine);
+        its = other.mul_add(*other, its);
+    }
+    let lengths = f32x8::splat(mine).sqrt() * f32x8::splat(its).sqrt();
+    at(&(f32x8::splat(both) / lengths.simd_max(f32x8::splat(1e-30f32))).to_array(), 0)
+}
+
+/// `linear` one product at a time, in the order of the definition. A chain of
+/// sums that each wait for the one before: no compiler makes vector code of it.
+fn slow_linear(x: &[f32], rows: usize, n_in: usize, w: &[f32], bias: &[f32], n_out: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    for t in 0..rows {
+        for o in 0..n_out {
+            let mut sum = at(bias, o);
+            for i in 0..n_in {
+                sum = at(x, t.wrapping_mul(n_in).wrapping_add(i)).mul_add(at(w, i.wrapping_mul(n_out).wrapping_add(o)), sum);
+            }
+            out.push(sum);
+        }
+    }
+    out
+}
+
+/// 8-bit weights with a step for each output row, and the same as floats on their side.
+fn small_matrix(dice: &mut Dice, n_in: usize, n_out: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+    let weights = dice.bytes(n_in.wrapping_mul(n_out));
+    let mut steps: Vec<f32> = Vec::new();
+    for o in 0..n_out {
+        steps.push(if o % 3 == 0 { 0.0002f32 } else if o % 3 == 1 { 0.0005f32 } else { 0.0009f32 });
+    }
+    let mut floats: Vec<f32> = Vec::new();
+    floats.resize(n_in.wrapping_mul(n_out), 0.0f32);
+    for o in 0..n_out {
+        for i in 0..n_in {
+            if let Some(weight) = weights.get(o.wrapping_mul(n_in).wrapping_add(i)) {
+                let float = i32x8::splat(i32::from(*weight)).cast::<f32>() * f32x8::splat(at(steps.as_slice(), o));
+                put(floats.as_mut_slice(), i.wrapping_mul(n_out).wrapping_add(o), at(&float.to_array(), 0));
+            }
+        }
+    }
+    (weights, steps, floats)
+}
+
+fn shape_of(hidden: usize, heads: usize, inner: usize, layers: usize, vocabulary: usize, positions: usize, small: bool, pooling: Pooling) -> Shape {
+    Shape { hidden, heads, inner, layers, vocabulary, positions, small, pooling }
+}
+
+/// Writes both sums of a file again, so that a change made to it is the only thing wrong.
+fn sum_again(bytes: &mut Vec<u8>) {
+    let body = match bytes.get(HEAD..) {
+        Some(body) => sum_of(body),
+        None => return,
+    };
+    if let Some(place) = bytes.get_mut(48..56) {
+        place.copy_from_slice(&body.to_le_bytes());
+    }
+    let head = match bytes.get(..56) {
+        Some(front) => sum_of(front),
+        None => return,
+    };
+    if let Some(place) = bytes.get_mut(56..64) {
+        place.copy_from_slice(&head.to_le_bytes());
+    }
+}
+
+/// Whether a vector is `count` zeros and nothing else.
+fn is_nothing(vector: &[f32], count: usize) -> bool {
+    let mut all = vector.len() == count;
+    for one in vector.iter() {
+        all = all && one.to_bits() == 0;
+    }
+    all
+}
+
+/// The model with `count` of its floats, from `from` on, set to `value`.
+fn with_floats(model: &Model, from: usize, count: usize, value: f32) -> Result<Model, Damage> {
+    let (floats, small) = model.weights();
+    let (mut floats, small) = (floats.to_vec(), small.to_vec());
+    if let Some(inside) = floats.get_mut(from..from.saturating_add(count)) {
+        inside.fill(value);
+    }
+    Model::new(model.shape(), floats, small)
+}
+
+/// The model with the word `id` made of zeros.
+fn without_word(model: &Model, id: usize) -> Result<Model, Damage> {
+    let shape = model.shape();
+    let start = id.saturating_mul(shape.hidden);
+    if !shape.small {
+        return with_floats(model, start, shape.hidden, 0.0f32);
+    }
+    let (floats, small) = model.weights();
+    let (floats, mut small) = (floats.to_vec(), small.to_vec());
+    if let Some(row) = small.get_mut(start..start.saturating_add(shape.hidden)) {
+        row.fill(0i8);
+    }
+    Model::new(shape, floats, small)
+}
+
+/// The size of the process's address space in kB, reserved memory included.
+#[unconfined]
+fn address_space() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmSize:") {
+            for word in rest.split_whitespace() {
+                return word.parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+/// How long the file of a head says it is, or why the head is refused.
+fn said_length(head: &[u8]) -> Result<u64, Damage> {
+    match Loader::new(head) {
+        Ok(loader) => Ok(loader.length()),
+        Err(damage) => Err(damage),
+    }
+}
+
+/// A file of a head alone, both its sums right: 32-bit weights, `[hidden, heads, inner, layers, vocabulary, positions]`.
+fn head_alone(sizes: [u32; 6]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(b"RATTLENC");
+    for value in [1u32, 0, 0].iter().chain(sizes.iter()) {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.resize(HEAD, 0u8);
+    sum_again(&mut bytes);
+    bytes
+}
+
+fn refused(bytes: &[u8], with: Damage) -> bool {
+    match from_bytes(bytes) {
+        Ok(_) => false,
+        Err(damage) => damage == with,
+    }
+}
+
+/// The file with the 4 bytes at `place` set to `value`, and the sums written again.
+fn with_u32(bytes: &Vec<u8>, place: usize, value: u32) -> Vec<u8> {
+    let mut changed = bytes.clone();
+    if let Some(four) = changed.get_mut(place..place.wrapping_add(4)) {
+        four.copy_from_slice(&value.to_le_bytes());
+    }
+    sum_again(&mut changed);
+    changed
+}
+
+/// A safetensors file with the tensors of a small BERT, as the published files name them.
+#[derive(Drop)]
+struct Published {
+    head: String,
+    data: Vec<u8>,
+    /// Every tensor is written as 16-bit floats.
+    half: bool,
+    /// Every float is written as the 32-bit float nearest below that a 16-bit one can hold.
+    rounded: bool,
+}
+
+/// A float as 16 bits, cut off and not rounded; one too small or too large for a normal 16-bit float becomes zero.
+#[total]
+fn narrow(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exponent = (bits >> 23) & 0xFF;
+    let fraction = (bits >> 13) & 0x3FF;
+    if exponent < 113 || exponent > 142 {
+        return u16::try_from(sign).unwrap_or(0);
+    }
+    u16::try_from(sign | (exponent.wrapping_sub(112) << 10) | fraction).unwrap_or(0)
+}
+
+impl Published {
+    #[unconfined]
+    fn add(&mut self, name: &str, kind: &str, shape: &str, floats: &[f32]) {
+        let from = self.data.len();
+        for float in floats.iter() {
+            if self.half && kind != "I64" {
+                self.data.extend_from_slice(&narrow(*float).to_le_bytes());
+            } else if self.rounded && kind != "I64" {
+                self.data.extend_from_slice(&half(narrow(*float)).unwrap_or(0.0f32).to_bits().to_le_bytes());
+            } else {
+                self.data.extend_from_slice(&float.to_bits().to_le_bytes());
+            }
+        }
+        let kind = if kind == "I64" { kind } else if self.half { "F16" } else if self.rounded { "F32" } else { kind };
+        if !self.head.is_empty() {
+            self.head.push(',');
+        }
+        self.head.push_str(format!("\"{}\":{{\"dtype\":\"{}\",\"shape\":{},\"data_offsets\":[{},{}]}}", name, kind, shape, from, self.data.len()).as_str());
+    }
+
+    fn bytes(&self, front: &str) -> Vec<u8> {
+        let mut head = String::from("{");
+        head.push_str(front);
+        head.push_str(self.head.as_str());
+        head.push_str("}   ");
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&(head.len() as u64).to_le_bytes());
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(self.data.as_slice());
+        out
+    }
+}
+
+/// A small BERT of made-up weights as a safetensors file. `leave_out` names a
+/// tensor that isn't written, and `kind` is what the query matrices say they hold.
+#[unconfined]
+fn published(dice: &mut Dice, h: usize, inner: usize, layers: usize, vocabulary: usize, positions: usize, leave_out: &str, kind: &str) -> Published {
+    let mut out = Published { head: String::new(), data: Vec::new(), half: kind == "F16", rounded: kind == "rounded" };
+    let mut ones: Vec<f32> = Vec::new();
+    ones.resize(h, 1.0f32);
+    let square = format!("[{},{}]", h, h);
+    let one = format!("[{}]", h);
+    out.add("embeddings.word_embeddings.weight", "F32", format!("[{},{}]", vocabulary, h).as_str(), dice.floats(vocabulary.wrapping_mul(h), 0.05f32).as_slice());
+    out.add("embeddings.position_embeddings.weight", "F32", format!("[{},{}]", positions, h).as_str(), dice.floats(positions.wrapping_mul(h), 0.05f32).as_slice());
+    out.add("embeddings.token_type_embeddings.weight", "F32", format!("[2,{}]", h).as_str(), dice.floats(h.wrapping_mul(2), 0.05f32).as_slice());
+    out.add("embeddings.LayerNorm.weight", "F32", one.as_str(), ones.as_slice());
+    out.add("embeddings.LayerNorm.bias", "F32", one.as_str(), dice.floats(h, 0.02f32).as_slice());
+    for layer in 0..layers {
+        for part in ["attention.self.query", "attention.self.key", "attention.self.value", "attention.output.dense"].iter() {
+            let name = format!("encoder.layer.{}.{}.weight", layer, part);
+            if name.as_str() != leave_out {
+                out.add(name.as_str(), if part.ends_with("query") { kind } else { "F32" }, square.as_str(), dice.floats(h.wrapping_mul(h), 0.05f32).as_slice());
+            }
+            out.add(format!("encoder.layer.{}.{}.bias", layer, part).as_str(), "F32", one.as_str(), dice.floats(h, 0.02f32).as_slice());
+        }
+        out.add(format!("encoder.layer.{}.attention.output.LayerNorm.weight", layer).as_str(), "F32", one.as_str(), ones.as_slice());
+        out.add(format!("encoder.layer.{}.attention.output.LayerNorm.bias", layer).as_str(), "F32", one.as_str(), dice.floats(h, 0.02f32).as_slice());
+        out.add(format!("encoder.layer.{}.intermediate.dense.weight", layer).as_str(), "F32", format!("[{},{}]", inner, h).as_str(), dice.floats(h.wrapping_mul(inner), 0.05f32).as_slice());
+        out.add(format!("encoder.layer.{}.intermediate.dense.bias", layer).as_str(), "F32", format!("[{}]", inner).as_str(), dice.floats(inner, 0.02f32).as_slice());
+        out.add(format!("encoder.layer.{}.output.dense.weight", layer).as_str(), "F32", format!("[{},{}]", h, inner).as_str(), dice.floats(h.wrapping_mul(inner), 0.05f32).as_slice());
+        out.add(format!("encoder.layer.{}.output.dense.bias", layer).as_str(), "F32", one.as_str(), dice.floats(h, 0.02f32).as_slice());
+        out.add(format!("encoder.layer.{}.output.LayerNorm.weight", layer).as_str(), "F32", one.as_str(), ones.as_slice());
+        out.add(format!("encoder.layer.{}.output.LayerNorm.bias", layer).as_str(), "F32", one.as_str(), dice.floats(h, 0.02f32).as_slice());
+    }
+    // A tensor that no encoder needs, of whole numbers, as the published files have one.
+    out.add("embeddings.position_ids", "I64", "[1,2]", &[0.0f32, 0.0, 0.0, 0.0]);
+    out
+}
+
+fn unfit(bytes: &[u8], with: Unfit) -> bool {
+    match Tensors::read(bytes) {
+        Ok(tensors) => match convert(&tensors, 2, Pooling::Mean, false) {
+            Ok(_) => false,
+            Err(why) => why == with,
+        },
+        Err(why) => why == with,
+    }
+}
+
+/// The best time of `reps` runs of each of the three: one product at a time, `linear`, `linear_small`. In nanoseconds.
+#[unconfined]
+fn three_times(reps: usize) -> (u128, u128, u128) {
+    let (rows, n_in, n_out) = (16usize, 384usize, 384usize);
+    let mut dice = Dice { state: 7 };
+    let w = dice.floats(n_in.wrapping_mul(n_out), 0.05f32);
+    let bias = dice.floats(n_out, 0.02f32);
+    let x = dice.floats(rows.wrapping_mul(n_in), 1.0f32);
+    let (small, steps, _) = small_matrix(&mut dice, n_in, n_out);
+    let mut out: Vec<f32> = Vec::new();
+    out.resize(rows.wrapping_mul(n_out), 0.0f32);
+    let mut scratch = Scratch::new();
+    let mut best = (u128::MAX, u128::MAX, u128::MAX);
+    for _ in 0..reps {
+        let clock = Instant::now();
+        black_box(slow_linear(black_box(x.as_slice()), rows, n_in, w.as_slice(), bias.as_slice(), n_out));
+        best.0 = best.0.min(clock.elapsed().as_nanos());
+        let clock = Instant::now();
+        for _ in 0..8 {
+            linear(black_box(x.as_slice()), rows, n_in, w.as_slice(), bias.as_slice(), n_out, out.as_mut_slice(), 16);
+        }
+        best.1 = best.1.min(clock.elapsed().as_nanos() / 8);
+        let clock = Instant::now();
+        for _ in 0..8 {
+            linear_small(black_box(x.as_slice()), rows, n_in, small.as_slice(), steps.as_slice(), bias.as_slice(), n_out, out.as_mut_slice(), &mut scratch);
+        }
+        best.2 = best.2.min(clock.elapsed().as_nanos() / 8);
+    }
+    (best.0.max(1), best.1.max(1), best.2.max(1))
+}
+
+#[unconfined]
+fn checks() -> u32 {
+    let mut tally = Tally { passed: 0, failed: 0 };
+    let mut dice = Dice { state: 99 };
+
+    // Kernels.
+    for sizes in [(5usize, 384usize, 1536usize), (3, 10, 24), (7, 13, 20), (1, 1, 1), (9, 1536, 384), (17, 384, 384)].iter() {
+        let (rows, n_in, n_out) = *sizes;
+        let w = dice.floats(n_in.wrapping_mul(n_out), 0.05f32);
+        let bias = dice.floats(n_out, 0.02f32);
+        let x = dice.floats(rows.wrapping_mul(n_in), 1.0f32);
+        let want = slow_linear(x.as_slice(), rows, n_in, w.as_slice(), bias.as_slice(), n_out);
+        for together in [1usize, 4, 16].iter() {
+            let mut out: Vec<f32> = Vec::new();
+            out.resize(rows.wrapping_mul(n_out), 7.0f32);
+            linear(x.as_slice(), rows, n_in, w.as_slice(), bias.as_slice(), n_out, out.as_mut_slice(), *together);
+            tally.check(all_near(out.as_slice(), want.as_slice(), 2e-4f32), format!("linear, 32-bit, {} x {} -> {}, {} together, against one product at a time", rows, n_in, n_out, together).as_str());
+        }
+        let (small, steps, floats) = small_matrix(&mut dice, n_in, n_out);
+        let want = slow_linear(x.as_slice(), rows, n_in, floats.as_slice(), bias.as_slice(), n_out);
+        let mut out: Vec<f32> = Vec::new();
+        out.resize(rows.wrapping_mul(n_out), 7.0f32);
+        let mut scratch = Scratch::new();
+        linear_small(x.as_slice(), rows, n_in, small.as_slice(), steps.as_slice(), bias.as_slice(), n_out, out.as_mut_slice(), &mut scratch);
+        // 12 bits of each input: an error of 1/4094 of the largest, times the weights.
+        tally.check(all_near(out.as_slice(), want.as_slice(), 9e-3f32), format!("linear, 8-bit with a step for each row, {} x {} -> {}, against floats", rows, n_in, n_out).as_str());
+    }
+
+    let a = dice.floats(100, 1.0f32);
+    let b = dice.floats(100, 1.0f32);
+    let mut want = 0.0f32;
+    for (one, other) in a.iter().zip(b.iter()) {
+        want = one.mul_add(*other, want);
+    }
+    tally.check(near(dot(a.as_slice(), b.as_slice()), want, 1e-4f32), "dot of 100 floats");
+
+    let small = dice.bytes(1000);
+    let other = dice.bytes(1000);
+    let mut whole: Vec<i16> = Vec::new();
+    for byte in other.iter() {
+        whole.push(i16::from(*byte).wrapping_mul(16));
+    }
+    let (mut want, mut want_bytes) = (0i64, 0i64);
+    for ((one, wide), narrow) in small.iter().zip(whole.iter()).zip(other.iter()) {
+        want = want.wrapping_add(i64::from(*one).wrapping_mul(i64::from(*wide)));
+        want_bytes = want_bytes.wrapping_add(i64::from(*one).wrapping_mul(i64::from(*narrow)));
+    }
+    let n = if small.len() >= 1000 && whole.len() >= 1000 && other.len() >= 1000 { 1000 } else { 0 };
+    tally.check(i64::from(inner::dot_small(small.as_slice(), whole.as_slice(), n)) == want, "dot of 1000 8-bit and 12-bit numbers, against 64 bits");
+    tally.check(i64::from(inner::dot_bytes(small.as_slice(), other.as_slice(), n)) == want_bytes, "dot of 1000 8-bit numbers, against 64 bits");
+
+    let mut xs: Vec<f32> = Vec::new();
+    xs.extend_from_slice(&[0.0f32, 1.0, -1.0, 3.0, -3.0, 0.5, -0.5, 6.0, -6.0, 2.0, -2.0]);
+    gelu(xs.as_mut_slice());
+    let want = [0.0f32, 0.8413447, -0.15865526, 2.9959502, -0.004049851, 0.34573123, -0.15426877, 6.0, 0.0, 1.9544997, -0.04550026];
+    tally.check(all_near(xs.as_slice(), &want, 1e-5f32), "gelu at 11 points, within 1e-5");
+
+    let mut xs: Vec<f32> = Vec::new();
+    xs.extend_from_slice(&[1.0f32, 2.0, 3.0]);
+    softmax(xs.as_mut_slice());
+    tally.check(all_near(xs.as_slice(), &[0.09003057f32, 0.24472847, 0.66524096], 1e-6f32), "softmax of 1, 2, 3");
+    let mut right = true;
+    for count in [1usize, 3, 8, 11].iter() {
+        for level in [-3.0e38f32, -2.3e30f32, 2.3e30f32, 3.0e38f32].iter() {
+            let mut xs: Vec<f32> = Vec::new();
+            xs.resize(*count, *level);
+            softmax(xs.as_mut_slice());
+            let each = at(&(f32x8::splat(1.0f32) / u32x8::splat(u32::try_from(*count).unwrap_or(1)).cast::<f32>()).to_array(), 0);
+            right = right && xs.iter().all(|x| near(*x, each, 1e-6f32));
+        }
+    }
+    tally.check(right, "softmax of 1, 3, 8 and 11 equal numbers, very low and very high, gives equal shares");
+    let mut xs: Vec<f32> = Vec::new();
+    xs.extend_from_slice(&[-3.0e38f32, -2.0e30, 5.0, 3.0e38, -3.0e38]);
+    softmax(xs.as_mut_slice());
+    tally.check(xs.as_slice() == &[0.0f32, 0.0, 0.0, 1.0, 0.0], "softmax of numbers as far apart as they can be gives all to the largest");
+    let mut xs = dice.floats(37, 5.0f32);
+    softmax(xs.as_mut_slice());
+    let mut sum = 0.0f32;
+    for x in xs.iter() {
+        sum = x.mul_add(1.0f32, sum);
+    }
+    tally.check(near(sum, 1.0f32, 1e-5f32), "softmax of 37 sums to 1");
+
+    let mut xs: Vec<f32> = Vec::new();
+    xs.extend_from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    layer_norm(xs.as_mut_slice(), &[2.0f32; 8], &[0.5f32; 8]);
+    let want = [-2.5550504f32, -1.682179, -0.80930775, 0.06356424, 0.93643576, 1.8093078, 2.682179, 3.5550504];
+    tally.check(all_near(xs.as_slice(), &want, 1e-5f32), "layer norm of 1..8");
+
+    // A pass.
+    let ids = [1u32, 5, 99, 3, 7];
+    let mut vectors: Vec<Vec<f32>> = Vec::new();
+    for small in [false, true].iter() {
+        for pooling in [Pooling::Mean, Pooling::First].iter() {
+            let what = format!("{}, {:?}", if *small { "8-bit" } else { "32-bit" }, pooling);
+            let Ok(model) = made_up(shape_of(384, 12, 1536, 2, 100, 64, *small, *pooling), 5) else {
+                tally.check(false, format!("a made-up model, {}", what).as_str());
+                continue;
+            };
+            let vector = model.encode(&ids);
+            let mut squares = 0.0f32;
+            for x in vector.iter() {
+                squares = x.mul_add(*x, squares);
+            }
+            tally.check(vector.len() == 384 && near(squares, 1.0f32, 1e-5f32) && mixed(vector.as_slice()) == mixed(model.encode(&ids).as_slice()), format!("a pass gives 384 numbers of length 1, the same each time ({})", what).as_str());
+            tally.check(mixed(vector.as_slice()) != mixed(model.encode(&[1u32, 5, 98, 3, 7]).as_slice()), format!("another word gives another vector ({})", what).as_str());
+            let mut long: Vec<u32> = Vec::new();
+            for place in 0..100u32 {
+                long.push(place % 100);
+            }
+            tally.check(mixed(model.encode(long.as_slice()).as_slice()) == mixed(model.encode(long.get(..64).unwrap_or(&[])).as_slice()), format!("pieces after the last position are left out ({})", what).as_str());
+            let empty = model.encode(&[]);
+            tally.check(is_nothing(empty.as_slice(), 384) && cosines(pack(vector.as_slice()).as_slice(), pack(empty.as_slice()).as_slice(), 384, 1).as_slice() == &[0.0f32], format!("no pieces give a vector of zeros, close to nothing ({})", what).as_str());
+            let zeros = match without_word(&model, 7) {
+                Ok(other) => mixed(other.encode(&[1u32, 7, 3]).as_slice()),
+                Err(_) => 0,
+            };
+            let mut same = zeros != mixed(model.encode(&[1u32, 7, 3]).as_slice());
+            for outside in [100u32, 101, 163, 164, 700, 4000000000].iter() {
+                same = same && mixed(model.encode(&[1u32, *outside, 3]).as_slice()) == zeros;
+            }
+            tally.check(same, format!("a number outside the vocabulary gives the numbers of a word of zeros ({})", what).as_str());
+            vectors.push(vector);
+        }
+    }
+    if let (Some(mean), Some(first)) = (vectors.get(0), vectors.get(1)) {
+        tally.check(cosine(mean.as_slice(), first.as_slice()) < 0.9999f32, "the mean of the rows and the first row are different vectors");
+    }
+    tally.check(made_up(shape_of(380, 12, 1536, 2, 100, 64, false, Pooling::Mean), 5).is_err() && made_up(shape_of(384, 7, 1536, 2, 100, 64, false, Pooling::Mean), 5).is_err() && made_up(shape_of(384, 12, 1536, 0, 100, 64, false, Pooling::Mean), 5).is_err(), "sizes that no model has are refused: a width of 380, 7 heads, no layer");
+
+    // Weights that are finite and far too large.
+    for small in [false, true].iter() {
+        let what = if *small { "8-bit" } else { "32-bit" };
+        for pooling in [Pooling::Mean, Pooling::First].iter() {
+            let shape = shape_of(16, 2, 32, 2, 10, 8, *small, *pooling);
+            let plan = plan(&shape);
+            let (Ok(model), Some(layer), Some(last)) = (made_up(shape, 11), plan.layers.first(), plan.layers.last()) else {
+                tally.check(false, "a small made-up model");
+                continue;
+            };
+            let query = if *small { layer.query.steps } else { layer.query.weights };
+            let output = if *small { layer.output.steps } else { layer.output.weights };
+            let mut nothing = true;
+            for (part, from, count) in [("places", plan.places, 128usize), ("the first gain", plan.first.gain, 16), ("a query", query, 16), ("a key's bias", layer.key.bias, 8), ("a value's bias", layer.value.bias, 16),
+                ("an output", output, 16), ("an inner bias", layer.up.bias, 32), ("one bias", layer.down.bias, 1), ("a later gain", layer.after_forward.gain, 16), ("the last shift", last.after_forward.shift, 3)].iter()
+            {
+                for size in [3.0e38f32, -3.0e38f32, 1.0e25f32].iter() {
+                    let found = match with_floats(&model, *from, *count, *size) {
+                        Ok(large) => {
+                            let vector = large.encode(&[1u32, 2, 3]);
+                            is_nothing(vector.as_slice(), 16) && cosines(pack(vector.as_slice()).as_slice(), pack(model.encode(&[1u32, 2, 3]).as_slice()).as_slice(), 16, 1).as_slice() == &[0.0f32]
+                        }
+                        Err(_) => false,
+                    };
+                    if !found {
+                        println!("     not zeros: {} of {}", part, size);
+                        nothing = false;
+                    }
+                }
+            }
+            // Every score of the first layer the same: about -2.3e30, or a small number. The shares are equal either way.
+            let mut alike = true;
+            let level = |up: f32| {
+                let flat = with_floats(&model, query, if *small { 16 } else { 256 }, 0.0f32)?;
+                let key = if *small { layer.key.steps } else { layer.key.weights };
+                let flat = with_floats(&flat, key, if *small { 16 } else { 256 }, 0.0f32)?;
+                let flat = with_floats(&flat, layer.query.bias, 16, up)?;
+                with_floats(&flat, layer.key.bias, 16, up.mul_add(-1.0f32, 0.0f32))
+            };
+            match (level(9.0e14f32), level(0.5f32)) {
+                (Ok(low), Ok(plain)) => {
+                    for ids in [[1u32, 2, 3, 4, 5, 6, 7, 8].as_slice(), [1u32, 2, 3].as_slice()].iter() {
+                        let (one, other) = (low.encode(ids), plain.encode(ids));
+                        if is_nothing(one.as_slice(), 16) || mixed(one.as_slice()) != mixed(other.as_slice()) {
+                            println!("     wrong: {} pieces with scores of -2.3e30, cosine {} with the right vector", ids.len(), cosine(one.as_slice(), other.as_slice()));
+                            alike = false;
+                        }
+                    }
+                }
+                _ => alike = false,
+            }
+            tally.check(alike, format!("scores of -2.3e30 give 3 and 8 pieces equal shares, as small equal ones do ({}, {:?})", what, pooling).as_str());
+            let mut short = true;
+            for shift in [0.0f32, 1.0e-20f32].iter() {
+                short = short && match with_floats(&model, last.after_forward.gain, 16, 0.0f32) {
+                    Ok(flat) => match with_floats(&flat, last.after_forward.shift, 16, *shift) { Ok(flat) => is_nothing(flat.encode(&[1u32, 2, 3]).as_slice(), 16), Err(_) => false },
+                    Err(_) => false,
+                };
+            }
+            tally.check(short, format!("a pooled row of zeros, or too short to bring to length 1, gives a vector of zeros ({}, {:?})", what, pooling).as_str());
+            tally.check(nothing, format!("weights so large that a pass overflows give a vector of zeros ({}, {:?})", what, pooling).as_str());
+            let mut none = true;
+            for bits in [0x7FC0_0000u32, 0x7F80_0000, 0xFF80_0000].iter() {
+                none = none && match with_floats(&model, 40, 1, f32::from_bits(*bits)) { Ok(_) => false, Err(why) => why == Damage::Number };
+            }
+            tally.check(none, format!("a model isn't made of weights that are infinite or no number ({}, {:?})", what, pooling).as_str());
+        }
+    }
+
+    // The file.
+    let huge = head_alone([8192, 64, 8192, 64, 1048576, 8192]);
+    tally.check(huge.len() == HEAD && refused(huge.as_slice(), Damage::Shape) && said_length(huge.as_slice()) == Err(Damage::Shape), "file: a head whose sizes need 137 GB is refused before anybody asks for the file's length");
+    // A word more is 4096 bytes more here, so there is a last vocabulary that fits.
+    let (head, limit) = (HEAD as u64, MAX_BYTES);
+    let least = said_length(head_alone([1024, 2, 8, 1, 1, 1]).as_slice()).unwrap_or(0);
+    let last = u32::try_from(limit.saturating_add(head).saturating_sub(least) / 4096).unwrap_or(0).saturating_add(1);
+    let (under, over) = (head_alone([1024, 2, 8, 1, last, 1]), head_alone([1024, 2, 8, 1, last.saturating_add(1), 1]));
+    let length = said_length(under.as_slice()).unwrap_or(0);
+    println!("     the last vocabulary that fits is {}, and its file {} bytes long", last, length);
+    tally.check(least > 0 && length <= limit.saturating_add(head) && length.saturating_add(4096) > limit.saturating_add(head), "file: weights just under 2 GiB are taken");
+    tally.check(said_length(over.as_slice()) == Err(Damage::Shape), "file: weights just over 2 GiB are refused");
+    let (fits, not) = (shape_of(1024, 2, 8, 1, last as usize, 1, false, Pooling::Mean), shape_of(1024, 2, 8, 1, last.saturating_add(1) as usize, 1, false, Pooling::Mean));
+    tally.check(fits.fits() && !not.fits() && match Model::new(not, Vec::new(), Vec::new()) { Ok(_) => false, Err(why) => why == Damage::Shape }, "no model is made whose file couldn't be read back: the same limit");
+    let before = address_space();
+    let loader = Loader::new(under.as_slice());
+    let during = address_space();
+    tally.check(before > 0 && during < before.saturating_add(100000) && match loader { Ok(mut loader) => loader.wants() == BLOCK && loader.feed(&[]).is_err(), Err(_) => false }, "file: the loader reserves nothing for the 2 GiB that a head asks for");
+    let path = format!("/tmp/rattle-encoder-cases-huge-{}.bin", std::process::id());
+    let written = std::fs::write(path.as_str(), under.as_slice()).is_ok();
+    tally.check(refused(under.as_slice(), Damage::Length) && written && match read(path.as_str()) { Ok(_) => false, Err(why) => why == Unread::Damaged(Damage::Length) }, "file: 64 bytes whose sizes need 2 GiB are refused by their length, in memory and on the disk");
+    let _ = std::fs::remove_file(path.as_str());
+    for small in [false, true].iter() {
+        let what = if *small { "8-bit" } else { "32-bit" };
+        let Ok(model) = made_up(shape_of(16, 2, 32, 2, 10, 8, *small, Pooling::First), 11) else {
+            tally.check(false, "a small made-up model");
+            continue;
+        };
+        let bytes = to_bytes(&model);
+        let same = match from_bytes(bytes.as_slice()) {
+            Ok(back) => mixed(back.encode(&[1u32, 2, 3]).as_slice()) == mixed(model.encode(&[1u32, 2, 3]).as_slice()) && back.shape() == model.shape(),
+            Err(_) => false,
+        };
+        tally.check(same, format!("file, {}: a model comes back and gives the same vector", what).as_str());
+        let mut flipped = bytes.clone();
+        if let Some(byte) = flipped.get_mut(HEAD.wrapping_add(41)) {
+            *byte ^= 4;
+        }
+        tally.check(refused(flipped.as_slice(), Damage::Sum), format!("file, {}: one changed bit in the weights", what).as_str());
+        let mut last = bytes.clone();
+        if let Some(byte) = last.last_mut() {
+            *byte ^= 0x80;
+        }
+        tally.check(refused(last.as_slice(), Damage::Sum), format!("file, {}: one changed bit in the last byte", what).as_str());
+        let mut swapped = bytes.clone();
+        let (one, other) = (HEAD.wrapping_add(64), HEAD.wrapping_add(96));
+        if let (Some(a), Some(b)) = (bytes.get(one..one.wrapping_add(32)), bytes.get(other..other.wrapping_add(32))) {
+            if let Some(place) = swapped.get_mut(one..one.wrapping_add(32)) {
+                place.copy_from_slice(b);
+            }
+            if let Some(place) = swapped.get_mut(other..other.wrapping_add(32)) {
+                place.copy_from_slice(a);
+            }
+        }
+        tally.check(refused(swapped.as_slice(), Damage::Sum), format!("file, {}: two blocks of 32 bytes that changed places", what).as_str());
+        let mut head_bit = bytes.clone();
+        if let Some(byte) = head_bit.get_mut(36) {
+            *byte ^= 1;
+        }
+        tally.check(refused(head_bit.as_slice(), Damage::Shape), format!("file, {}: one changed bit in the head", what).as_str());
+        let mut short = bytes.clone();
+        short.pop();
+        tally.check(refused(short.as_slice(), Damage::Length), format!("file, {}: one byte short", what).as_str());
+        let mut long = bytes.clone();
+        long.push(0);
+        tally.check(refused(long.as_slice(), Damage::Length), format!("file, {}: one byte more", what).as_str());
+        tally.check(refused(bytes.get(..HEAD).unwrap_or(&[]), Damage::Length), format!("file, {}: the head alone", what).as_str());
+        tally.check(refused(bytes.get(..20).unwrap_or(&[]), Damage::NotAModel) && refused(&[], Damage::NotAModel), format!("file, {}: half a head, and nothing", what).as_str());
+        let mut other = bytes.clone();
+        if let Some(byte) = other.get_mut(0) {
+            *byte = 0x58;
+        }
+        tally.check(refused(other.as_slice(), Damage::NotAModel), format!("file, {}: another format", what).as_str());
+        tally.check(refused(with_u32(&bytes, 8, 2).as_slice(), Damage::Version), format!("file, {}: a later version", what).as_str());
+        tally.check(refused(with_u32(&bytes, 12, 2).as_slice(), Damage::Shape) && refused(with_u32(&bytes, 16, 2).as_slice(), Damage::Shape) && refused(with_u32(&bytes, 44, 1).as_slice(), Damage::Shape), format!("file, {}: a kind, a pooling and a spare field that there aren't", what).as_str());
+        tally.check(refused(with_u32(&bytes, 20, 12).as_slice(), Damage::Shape) && refused(with_u32(&bytes, 24, 3).as_slice(), Damage::Shape) && refused(with_u32(&bytes, 32, 0).as_slice(), Damage::Shape) && refused(with_u32(&bytes, 36, 4000000).as_slice(), Damage::Shape), format!("file, {}: sizes that no model has", what).as_str());
+        tally.check(refused(with_u32(&bytes, 32, 3).as_slice(), Damage::Length) && refused(with_u32(&bytes, 36, 9).as_slice(), Damage::Length), format!("file, {}: sizes that need another length", what).as_str());
+        tally.check(refused(with_u32(&bytes, HEAD.wrapping_add(8), 0x7FC0_0000).as_slice(), Damage::Number) && refused(with_u32(&bytes, HEAD.wrapping_add(8), 0xFF80_0000).as_slice(), Damage::Number), format!("file, {}: a float that is no number, and an infinite one", what).as_str());
+
+        // The loader, fed by hand.
+        let fed = match Loader::new(bytes.get(..HEAD).unwrap_or(&[])) {
+            Ok(mut loader) => {
+                let wanted = loader.wants();
+                let wrong = loader.feed(bytes.get(HEAD..HEAD.wrapping_add(wanted).wrapping_sub(1)).unwrap_or(&[])) == Err(Damage::Length);
+                let none = loader.feed(&[]) == Err(Damage::Length);
+                wrong && none && wanted > 0 && loader.length() == bytes.len() as u64 && match loader.finish() {
+                    Ok(_) => false,
+                    Err(damage) => damage == Damage::Length,
+                }
+            }
+            Err(_) => false,
+        };
+        tally.check(fed, format!("file, {}: the loader refuses a block of another length, and to finish early", what).as_str());
+    }
+
+    // A model of several blocks, through a real file.
+    let large = shape_of(384, 12, 1536, 1, 3000, 64, true, Pooling::Mean);
+    if let Ok(model) = made_up(large, 3) {
+        let bytes = to_bytes(&model);
+        let want = mixed(model.encode(&ids).as_slice());
+        tally.check(bytes.len() > BLOCK.wrapping_mul(2) && match from_bytes(bytes.as_slice()) { Ok(back) => mixed(back.encode(&ids).as_slice()) == want, Err(_) => false }, "file: a model of several blocks comes back");
+        let path = format!("/tmp/rattle-encoder-cases-{}.bin", std::process::id());
+        let written = std::fs::write(path.as_str(), bytes.as_slice()).is_ok();
+        let by_hand = match Loader::new(bytes.get(..HEAD).unwrap_or(&[])) {
+            Ok(mut loader) => {
+                let mut from = HEAD;
+                while from < bytes.len() {
+                    let to = from.saturating_add(loader.wants().max(1));
+                    if loader.feed(bytes.get(from..to).unwrap_or(&[])).is_err() {
+                        break;
+                    }
+                    from = to;
+                }
+                match loader.finish() { Ok(back) => mixed(back.encode(&ids).as_slice()) == want, Err(_) => false }
+            }
+            Err(_) => false,
+        };
+        tally.check(by_hand, "file: the loader, fed by hand, gives the model of several blocks");
+        tally.check(written && match read(path.as_str()) { Ok(back) => mixed(back.encode(&ids).as_slice()) == want, Err(_) => false }, "file: written to disk and read in blocks");
+        let cut = std::fs::write(path.as_str(), bytes.get(..bytes.len().wrapping_sub(BLOCK)).unwrap_or(&[])).is_ok();
+        tally.check(cut && match read(path.as_str()) { Ok(_) => false, Err(why) => why == Unread::Damaged(Damage::Length) }, "file: a megabyte cut off is seen before the weights are read");
+        let _ = std::fs::remove_file(path.as_str());
+        tally.check(match read(path.as_str()) { Ok(_) => false, Err(why) => why == Unread::NoFile }, "file: one that isn't there");
+    } else {
+        tally.check(false, "a larger made-up model");
+    }
+
+    // 16-bit floats, as some models are published.
+    let points = half(0x3C00) == Some(1.0f32) && half(0xC000) == Some(-2.0f32) && half(0x0001) == Some(1.0f32 / 16777216.0f32)
+        && half(0x7BFF) == Some(65504.0f32) && half(0x3555) == Some(0.333251953125f32) && half(0x0400) == Some(1.0f32 / 16384.0f32)
+        && half(0x03FF) == Some(1023.0f32 / 16777216.0f32) && half(0x8000).unwrap_or(1.0f32).to_bits() == 0x8000_0000u32
+        && half(0x7C00).is_none() && half(0xFC00).is_none() && half(0x7E00).is_none() && half(0xFFFF).is_none();
+    tally.check(points, "16-bit floats: one, minus two, the smallest, the largest, a third, both zeros, and none for infinite ones");
+    let mut all = true;
+    for bits in 0..0x7C00u16 {
+        // Each is larger than the one before, and narrow gives the normal ones back.
+        let (this, next) = (half(bits).unwrap_or(-1.0f32), half(bits.wrapping_add(1)).unwrap_or(f32::MAX));
+        all = all && this >= 0.0f32 && this < next && (bits < 0x0400 || narrow(this) == bits);
+    }
+    tally.check(all, "16-bit floats: all 31,744 that aren't negative are in order, and the normal ones come back");
+    let (mut dice_half, mut dice_rounded) = (Dice { state: 777 }, Dice { state: 777 });
+    let (as_half, as_rounded) = (published(&mut dice_half, 16, 32, 2, 12, 8, "", "F16").bytes(""), published(&mut dice_rounded, 16, 32, 2, 12, 8, "", "rounded").bytes(""));
+    match (Tensors::read(as_half.as_slice()), Tensors::read(as_rounded.as_slice())) {
+        (Ok(halves), Ok(rounded)) => {
+            let wide = match (convert(&halves, 2, Pooling::Mean, false), convert(&rounded, 2, Pooling::Mean, false)) {
+                (Ok(one), Ok(other)) => to_bytes(&one) == to_bytes(&other),
+                _ => false,
+            };
+            let small = match (convert(&halves, 2, Pooling::Mean, true), convert(&rounded, 2, Pooling::Mean, true)) {
+                (Ok(one), Ok(other)) => to_bytes(&one) == to_bytes(&other),
+                _ => false,
+            };
+            tally.check(as_half.len() < as_rounded.len() && wide && small, "safetensors of 16-bit floats: the same model as from the same numbers in 32 bits");
+        }
+        _ => tally.check(false, "safetensors of 16-bit floats: the same model as from the same numbers in 32 bits"),
+    }
+    // The last 16 bytes are the whole numbers; the byte before them ends the last float.
+    let mut broken = as_half.clone();
+    let last = broken.len().wrapping_sub(1);
+    if let Some(byte) = broken.get_mut(last.wrapping_sub(16)) {
+        *byte = 0x7C;
+    }
+    tally.check(unfit(broken.as_slice(), Unfit::Number), "safetensors refused: an infinite 16-bit float");
+    tally.check(Tensors::read(as_half.get(..last).unwrap_or(&[])).is_err(), "safetensors refused: 16-bit floats with the last byte missing");
+
+    // The published format.
+    let mut dice = Dice { state: 4242 };
+    let good = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+    let bytes = good.bytes("\"__metadata__\":{\"format\":\"pt\",\"note\":\"a } brace, a \\\" quote\"},");
+    match Tensors::read(bytes.as_slice()) {
+        Ok(tensors) => {
+            tally.check(tensors.list.len() == 38 && tensors.find("encoder.layer.1.output.dense.weight").map(|found| found.shape) == Some([16usize, 32]) && tensors.find("nothing").is_none(), "safetensors: 38 tensors are found, with their shapes");
+            match (convert(&tensors, 2, Pooling::Mean, false), convert(&tensors, 2, Pooling::Mean, true)) {
+                (Ok(wide), Ok(small)) => {
+                    let shape = wide.shape();
+                    tally.check(shape.hidden == 16 && shape.inner == 32 && shape.layers == 2 && shape.vocabulary == 12 && shape.positions == 8 && small.shape().small, "safetensors: the sizes are read off the tensors");
+                    let mut lowest = 1.0f32;
+                    for text in [[1u32, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 0], [3, 3, 3, 3]].iter() {
+                        let close = cosine(wide.encode(text.as_slice()).as_slice(), small.encode(text.as_slice()).as_slice());
+                        if close < lowest {
+                            lowest = close;
+                        }
+                    }
+                    println!("     lowest cosine of 8-bit against 32-bit on made-up weights: {}", lowest);
+                    tally.check(lowest > 0.99f32, "safetensors: converted to 8 bits, the vectors stay within a cosine of 0.99 of the 32-bit ones");
+                    let back = from_bytes(to_bytes(&small).as_slice());
+                    tally.check(match back { Ok(back) => mixed(back.encode(&[1u32, 2, 3]).as_slice()) == mixed(small.encode(&[1u32, 2, 3]).as_slice()), Err(_) => false }, "safetensors: a converted model goes through our file unchanged");
+                    // Turning a matrix on its side, and adding the token type: one product at a time.
+                    let (floats, _) = wide.weights();
+                    let words = tensors.floats("embeddings.word_embeddings.weight", 12, 16).unwrap_or(Vec::new());
+                    let places = tensors.floats("embeddings.position_embeddings.weight", 8, 16).unwrap_or(Vec::new());
+                    let kinds = tensors.floats("embeddings.token_type_embeddings.weight", 2, 16).unwrap_or(Vec::new());
+                    let query = tensors.floats("encoder.layer.0.attention.self.query.weight", 16, 16).unwrap_or(Vec::new());
+                    let mut right = floats.get(..192) == Some(words.as_slice());
+                    for place in 0..8usize {
+                        for column in 0..16usize {
+                            let want = at(places.as_slice(), place.wrapping_mul(16).wrapping_add(column)).mul_add(1.0f32, at(kinds.as_slice(), column));
+                            right = right && near(at(floats, 192usize.wrapping_add(place.wrapping_mul(16)).wrapping_add(column)), want, 1e-7f32);
+                        }
+                    }
+                    // After the words (192), the places (128) and the first norm (32) comes the query matrix.
+                    for i in 0..16usize {
+                        for o in 0..16usize {
+                            right = right && at(floats, 352usize.wrapping_add(i.wrapping_mul(16)).wrapping_add(o)).to_bits() == at(query.as_slice(), o.wrapping_mul(16).wrapping_add(i)).to_bits();
+                        }
+                    }
+                    tally.check(right, "safetensors: words as they are, the first token type added to each place, matrices turned on their side");
+                }
+                _ => tally.check(false, "safetensors: a small model is converted"),
+            }
+        }
+        Err(_) => tally.check(false, "safetensors: a small file is read"),
+    }
+    let plain = good.bytes("");
+    tally.check(unfit(plain.get(..plain.len().wrapping_sub(1)).unwrap_or(&[]), Unfit::Place), "safetensors refused: the last byte missing");
+    tally.check(unfit(plain.get(..6).unwrap_or(&[]), Unfit::NotSafetensors) && unfit(plain.get(..300).unwrap_or(&[]), Unfit::NotSafetensors), "safetensors refused: cut inside the head");
+    let mut longer = plain.clone();
+    if let Some(byte) = longer.get_mut(7) {
+        *byte = 0x40;
+    }
+    tally.check(unfit(longer.as_slice(), Unfit::NotSafetensors), "safetensors refused: a head longer than the file");
+    let mut broken = plain.clone();
+    if let Some(byte) = broken.get_mut(8) {
+        *byte = 0x5B;
+    }
+    tally.check(unfit(broken.as_slice(), Unfit::NotSafetensors), "safetensors refused: a head that is no JSON object");
+    let mut dice = Dice { state: 4242 };
+    tally.check(unfit(published(&mut dice, 16, 32, 2, 12, 8, "encoder.layer.1.attention.self.value.weight", "F32").bytes("").as_slice(), Unfit::Missing), "safetensors refused: a matrix isn't there");
+    for layer in 0..3usize {
+        let mut dice = Dice { state: 4242 };
+        let gone = format!("encoder.layer.{}.attention.self.query.weight", layer);
+        tally.check(unfit(published(&mut dice, 16, 32, 3, 12, 8, gone.as_str(), "F32").bytes("").as_slice(), Unfit::Missing), format!("safetensors refused: layer {} of 0 to 2 has no query matrix", layer).as_str());
+    }
+    for (more, why) in [("encoder.layer.2.output.dense.bias", Unfit::Missing), ("encoder.layer.7.attention.self.query.weight", Unfit::Missing), ("bert.encoder.layer.2.anything", Unfit::Missing),
+        ("encoder.layer.64.output.dense.bias", Unfit::Model(Damage::Shape)), ("encoder.layer.99999999999999999999999.a", Unfit::Model(Damage::Shape)), ("encoder.layer.two.a", Unfit::Model(Damage::Shape))].iter()
+    {
+        let mut dice = Dice { state: 4242 };
+        let mut later = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+        later.add(more, "F32", "[4]", &[0.0f32; 4]);
+        tally.check(unfit(later.bytes("").as_slice(), *why), format!("safetensors refused: 2 layers and a tensor {}", more).as_str());
+    }
+    for (name, what) in [("encoder\\u002elayer.2.attention.self.query.weight", "a layer's name written with an escape"), ("anything\\n", "any name with an escape"),
+        ("encoder.layer.1.output.dense.bias", "two tensors of the same name"), ("embeddings.word_embeddings.weight", "the words twice")].iter()
+    {
+        let mut dice = Dice { state: 4242 };
+        let mut other = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+        other.add(name, "F32", "[4]", &[0.0f32; 4]);
+        tally.check(unfit(other.bytes("").as_slice(), Unfit::NotSafetensors), format!("safetensors refused: {}", what).as_str());
+    }
+    let mut dice = Dice { state: 4242 };
+    let most = published(&mut dice, 8, 8, 64, 3, 2, "", "F32").bytes("");
+    let layers = match Tensors::read(most.as_slice()) {
+        Ok(tensors) => match convert(&tensors, 2, Pooling::Mean, true) { Ok(model) => model.shape().layers, Err(_) => 0 },
+        Err(_) => 0,
+    };
+    let mut dice = Dice { state: 4242 };
+    tally.check(layers == 64 && unfit(published(&mut dice, 8, 8, 65, 3, 2, "", "F32").bytes("").as_slice(), Unfit::Model(Damage::Shape)), "safetensors: 64 layers are taken, 65 refused");
+    let mut dice = Dice { state: 4242 };
+    tally.check(unfit(published(&mut dice, 16, 32, 2, 12, 8, "", "F64").bytes("").as_slice(), Unfit::Kind), "safetensors refused: a matrix of 64-bit floats");
+    let mut dice = Dice { state: 4242 };
+    tally.check(unfit(published(&mut dice, 12, 32, 2, 12, 8, "", "F32").bytes("").as_slice(), Unfit::Model(Damage::Shape)), "safetensors refused: a width of 12");
+    let mut dice = Dice { state: 4242 };
+    let mut not_a_number = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+    if let Some(four) = not_a_number.data.get_mut(40..44) {
+        four.copy_from_slice(&0x7FC0_0000u32.to_le_bytes());
+    }
+    tally.check(unfit(not_a_number.bytes("").as_slice(), Unfit::Number), "safetensors refused: a float that is no number");
+    let mut dice = Dice { state: 4242 };
+    let mut outside = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+    outside.head.push_str(",\"more\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[99999990,99999999]}");
+    tally.check(unfit(outside.bytes("").as_slice(), Unfit::Place), "safetensors refused: a tensor outside the file");
+    let mut dice = Dice { state: 4242 };
+    let mut wrong_length = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+    let end = wrong_length.data.len();
+    wrong_length.data.extend_from_slice(&[0u8; 12]);
+    wrong_length.head.push_str(format!(",\"more\":{{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[{},{}]}}", end, end.saturating_add(12)).as_str());
+    tally.check(unfit(wrong_length.bytes("").as_slice(), Unfit::Place), "safetensors refused: a tensor shorter than its shape");
+    for (from, to, what) in [(0usize, 16usize, "that shares its bytes with the words"), (764, 780, "that lies over the end of the words and the first place"), (16, 32, "inside the words")].iter() {
+        let mut dice = Dice { state: 4242 };
+        let mut shared = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+        shared.head.push_str(format!(",\"more\":{{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[{},{}]}}", from, to).as_str());
+        tally.check(unfit(shared.bytes("").as_slice(), Unfit::Place), format!("safetensors refused: a tensor {}", what).as_str());
+    }
+    let mut dice = Dice { state: 4242 };
+    let mut empty = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+    empty.head.push_str(",\"more\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[16,16]}");
+    let first = empty.bytes("\"early\":{\"dtype\":\"I64\",\"shape\":[0,3],\"data_offsets\":[768,768]},");
+    tally.check(match Tensors::read(first.as_slice()) { Ok(tensors) => convert(&tensors, 2, Pooling::Mean, false).is_ok(), Err(_) => false }, "safetensors: tensors of no bytes share none");
+    let mut dice = Dice { state: 4242 };
+    let mut large = published(&mut dice, 16, 32, 2, 12, 8, "", "F32");
+    // The second number of the first place, and of the first token type: 12 words, then 8 places, of 64 bytes.
+    for at_byte in [772usize, 1284].iter() {
+        if let Some(four) = large.data.get_mut(*at_byte..at_byte.saturating_add(4)) {
+            four.copy_from_slice(&0x7F7F_FFFFu32.to_le_bytes());
+        }
+    }
+    tally.check(unfit(large.bytes("").as_slice(), Unfit::Number), "safetensors refused: a place and a token type whose sum is infinite");
+
+    // Stored vectors.
+    let mut dice = Dice { state: 77 };
+    let question = dice.floats(384, 1.0f32);
+    let packed = pack(question.as_slice());
+    let mut top: i32 = 0;
+    for number in packed.iter() {
+        let wide = i32::from(*number);
+        top = top.max(if wide < 0 { 0i32.wrapping_sub(wide) } else { wide });
+    }
+    tally.check(packed.len() == 384 && top == 127, "pack: as many numbers, the largest at 127");
+    let mut unpacked: Vec<f32> = Vec::new();
+    for number in packed.iter() {
+        unpacked.push(at(&i32x8::splat(i32::from(*number)).cast::<f32>().to_array(), 0));
+    }
+    tally.check(cosine(question.as_slice(), unpacked.as_slice()) > 0.9999f32, "pack: the direction stays, within a cosine of 0.9999");
+    let mut none = true;
+    for bits in [0x7FC0_0000u32, 0x7F80_0000, 0xFF80_0000].iter() {
+        let mut broken = question.clone();
+        put(broken.as_mut_slice(), 100, f32::from_bits(*bits));
+        let packed = pack(broken.as_slice());
+        none = none && packed.len() == 384 && packed.iter().all(|number| *number == 0);
+    }
+    tally.check(none, "pack: a vector with a number that is infinite or none becomes zeros");
+    let rows = 50usize;
+    let mut stored: Vec<i8> = Vec::new();
+    let mut floats: Vec<Vec<f32>> = Vec::new();
+    for _ in 0..rows {
+        let row = dice.floats(384, 1.0f32);
+        stored.extend_from_slice(pack(row.as_slice()).as_slice());
+        floats.push(row);
+    }
+    let got = scores(packed.as_slice(), stored.as_slice(), 384, rows);
+    let close = cosines(packed.as_slice(), stored.as_slice(), 384, rows);
+    let (mut exact, mut alike) = (got.len() == rows, close.len() == rows);
+    for row in 0..rows {
+        let mut want = 0i64;
+        for column in 0..384usize {
+            let a = packed.get(column).copied().unwrap_or(0);
+            let b = stored.get(row.wrapping_mul(384).wrapping_add(column)).copied().unwrap_or(0);
+            want = want.wrapping_add(i64::from(a).wrapping_mul(i64::from(b)));
+        }
+        exact = exact && got.get(row).map(|score| i64::from(*score)) == Some(want);
+        if let Some(original) = floats.get(row) {
+            alike = alike && near(at(close.as_slice(), row), cosine(question.as_slice(), original.as_slice()), 2e-3f32);
+        }
+    }
+    tally.check(exact, "scores: 50 rows of 384, against sums in 64 bits");
+    tally.check(alike, "cosines: within 0.002 of the cosines of the vectors before they were packed");
+    tally.check(near(at(cosines(packed.as_slice(), packed.as_slice(), 384, 1).as_slice(), 0), 1.0f32, 1e-6f32), "cosines: a vector with itself gives 1");
+    let beyond = scores(packed.as_slice(), stored.as_slice(), 384, rows.wrapping_add(3));
+    tally.check(beyond.len() == 53 && beyond.get(49) == got.get(49) && beyond.get(50) == Some(&0) && beyond.get(52) == Some(&0), "scores: one for each row asked for, 0 for rows that aren't stored");
+    let other = scores(packed.get(..100).unwrap_or(&[]), stored.as_slice(), 384, 5);
+    tally.check(other.as_slice() == &[0i32, 0, 0, 0, 0] && scores(packed.as_slice(), stored.as_slice(), 0, 2).as_slice() == &[0i32, 0] && cosines(&[], &[], 384, 2).as_slice() == &[0.0f32, 0.0], "scores: a question of another width, and a width of 0, give 0");
+    let mut lowest: Vec<i8> = Vec::new();
+    lowest.resize(MAX_WIDTH, i8::MIN);
+    tally.check(scores(lowest.as_slice(), lowest.as_slice(), MAX_WIDTH, 1).as_slice() == &[1073741824i32], "scores: the widest row of the lowest numbers doesn't wrap");
+    lowest.push(i8::MIN);
+    tally.check(scores(lowest.as_slice(), lowest.as_slice(), MAX_WIDTH.wrapping_add(1), 1).as_slice() == &[0i32], "scores: a wider row is refused");
+
+    // Speed, as a ratio in this run, so that a busy machine doesn't fail it.
+    let (slow, wide, small) = three_times(7);
+    let (wide_ratio, small_ratio) = (slow.checked_div(wide).unwrap_or(0), slow.checked_div(small).unwrap_or(0));
+    println!("     one product at a time {} us, linear 32-bit {} us ({} times faster), 8-bit {} us ({} times faster)", slow / 1000, wide / 1000, wide_ratio, small / 1000, small_ratio);
+    tally.check(wide_ratio >= 12, "speed: the 32-bit kernel is at least 12 times faster than one product at a time");
+    tally.check(small_ratio >= 12, "speed: the 8-bit kernel is at least 12 times faster than one product at a time");
+
+    println!("{} passed, {} failed", tally.passed, tally.failed);
+    tally.failed
+}
+
+#[unconfined]
+fn memory() {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if line.starts_with("VmHWM") || line.starts_with("VmRSS") {
+                println!("   {}", line);
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn forward(layers: usize, pieces: usize, small: bool, reps: usize) -> u8 {
+    let Ok(model) = made_up(shape_of(384, 12, 1536, layers, 30522, 512, small, Pooling::Mean), 1) else {
+        return 1;
+    };
+    let mut dice = Dice { state: 31 };
+    let mut ids: Vec<u32> = Vec::new();
+    for _ in 0..pieces {
+        ids.push(u32::try_from(dice.next() % 30522).unwrap_or(0));
+    }
+    let mut best = u128::MAX;
+    let mut check = 0u32;
+    for _ in 0..reps.max(1) {
+        let clock = Instant::now();
+        let vector = model.encode(black_box(ids.as_slice()));
+        best = best.min(clock.elapsed().as_micros());
+        check = mixed(vector.as_slice());
+    }
+    println!("{} pieces, {} layers, {}: best {} us, check {:08x}", pieces, layers, if small { "8-bit" } else { "32-bit" }, best, check);
+    memory();
+    0
+}
+
+#[unconfined]
+fn speed() -> u8 {
+    let (slow, wide, small) = three_times(9);
+    let adds: u128 = 2359296000;
+    println!("16 x 384 -> 384: one product at a time {} us; linear 32-bit {} us, {} million multiply-adds a second; 8-bit {} us, {} million", slow / 1000, wide / 1000, adds.checked_div(wide).unwrap_or(0), small / 1000, adds.checked_div(small).unwrap_or(0));
+    let mut dice = Dice { state: 5 };
+    let rows = 20000usize;
+    let stored = dice.bytes(rows.wrapping_mul(384));
+    let question = dice.bytes(384);
+    let (mut sums, mut angles) = (u128::MAX, u128::MAX);
+    let mut seen = 0i64;
+    for _ in 0..9 {
+        let clock = Instant::now();
+        let got = scores(black_box(question.as_slice()), stored.as_slice(), 384, rows);
+        sums = sums.min(clock.elapsed().as_micros());
+        let clock = Instant::now();
+        let close = cosines(black_box(question.as_slice()), stored.as_slice(), 384, rows);
+        angles = angles.min(clock.elapsed().as_micros());
+        seen = seen.wrapping_add(i64::from(got.get(7).copied().unwrap_or(0))).wrapping_add(close.len() as i64);
+    }
+    println!("one question against 20,000 stored rows of 384: scores {} us, cosines {} us (best of 9, check {})", sums, angles, seen);
+    0
+}
+
+#[unconfined]
+fn load(path: &str) -> u8 {
+    let clock = Instant::now();
+    let model = match read(path) {
+        Ok(model) => model,
+        Err(why) => {
+            println!("no model: {:?}", why);
+            return 1;
+        }
+    };
+    let read_in = clock.elapsed().as_micros();
+    let shape = model.shape();
+    let clock = Instant::now();
+    let vector = model.encode(&[101u32, 2023, 2003, 1037, 3231, 102]);
+    println!("read and checked in {} us; a pass of 6 pieces in {} us; {} layers, {}, {:?}, check {:08x}", read_in, clock.elapsed().as_micros(), shape.layers, if shape.small { "8-bit" } else { "32-bit" }, shape.pooling, mixed(vector.as_slice()));
+    memory();
+    0
+}
+
+#[unconfined]
+fn embed(model: &str, ids: &str, to: &str) -> u8 {
+    let clock = Instant::now();
+    let model = match read(model) {
+        Ok(model) => model,
+        Err(why) => {
+            println!("no model: {:?}", why);
+            return 1;
+        }
+    };
+    let read_in = clock.elapsed().as_micros();
+    let Ok(lines) = std::fs::read_to_string(ids) else {
+        println!("can't read {}", ids);
+        return 2;
+    };
+    let mut out = String::new();
+    let mut times = String::new();
+    for line in lines.lines() {
+        let mut numbers: Vec<u32> = Vec::new();
+        for word in line.split_whitespace() {
+            numbers.push(word.parse::<u32>().unwrap_or(0));
+        }
+        let clock = Instant::now();
+        let vector = model.encode(numbers.as_slice());
+        times.push_str(format!(" {}:{}", numbers.len(), clock.elapsed().as_micros()).as_str());
+        let packed = pack(vector.as_slice());
+        for x in vector.iter() {
+            out.push_str(format!("{} ", x).as_str());
+        }
+        out.push('|');
+        for x in packed.iter() {
+            out.push_str(format!(" {}", x).as_str());
+        }
+        out.push('\n');
+    }
+    println!("read and checked in {} us; pieces:microseconds{}", read_in, times);
+    memory();
+    match std::fs::write(to, out.as_bytes()) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    }
+}
+
+/// Writes a made-up model of the published models' sizes to a file.
+#[unconfined]
+fn save(path: &str, layers: usize, small: bool) -> u8 {
+    let Ok(model) = made_up(shape_of(384, 12, 1536, layers, 30522, 512, small, Pooling::Mean), 1) else {
+        return 1;
+    };
+    let bytes = to_bytes(&model);
+    println!("{} bytes", bytes.len());
+    match std::fs::write(path, bytes.as_slice()) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    }
+}
+
+/// How long the sum over a file's bytes takes, once they are in memory.
+#[unconfined]
+fn sum(path: &str) -> u8 {
+    let Ok(bytes) = std::fs::read(path) else {
+        println!("can't read {}", path);
+        return 2;
+    };
+    let mut best = u128::MAX;
+    let mut value = 0u64;
+    for _ in 0..7 {
+        let clock = Instant::now();
+        value = sum_of(black_box(bytes.as_slice()));
+        best = best.min(clock.elapsed().as_micros());
+    }
+    println!("the sum of {} bytes in {} us (best of 7, {:016x})", bytes.len(), best, value);
+    0
+}
+
+fn word(given: &Vec<String>, at: usize) -> &str {
+    match given.get(at) {
+        Some(text) => text.as_str(),
+        None => "",
+    }
+}
+
+fn number(given: &Vec<String>, at: usize, or: usize) -> usize {
+    match given.get(at) {
+        Some(text) => text.parse::<usize>().unwrap_or(or),
+        None => or,
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let Ok(given) = std::env::try_args() else {
+        return 2;
+    };
+    let given: Vec<String> = given.collect();
+    match word(&given, 1) {
+        "" => {
+            if checks() > 0 {
+                return 1;
+            }
+            0
+        }
+        "speed" => speed(),
+        "fwd" => forward(number(&given, 2, 6), number(&given, 3, 10), word(&given, 4) == "s", number(&given, 5, 1)),
+        "load" => load(word(&given, 2)),
+        "save" => save(word(&given, 2), number(&given, 3, 6), word(&given, 4) == "s"),
+        "sum" => sum(word(&given, 2)),
+        "embed" => embed(word(&given, 2), word(&given, 3), word(&given, 4)),
+        _ => {
+            println!("cases | cases speed | cases fwd LAYERS PIECES f|s N | cases load MODEL | cases save MODEL LAYERS f|s | cases sum FILE | cases embed MODEL IDS OUT");
+            2
+        }
+    }
+}

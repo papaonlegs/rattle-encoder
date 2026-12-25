@@ -1,0 +1,17 @@
+== Kernels, passes and the scan of stored vectors on made-up weights: a cloud machine with 4 vCPU (Broadwell 2.3 GHz),
+== DigitalOcean, one thread, 2026-12-25 00:38Z. The host was shared and busy, so the times are longer than an idle one's.
+16 x 384 -> 384: one product at a time 4600 us; linear 32-bit 177 us, 13293 million multiply-adds a second; 8-bit 210 us, 11188 million
+(in the checks, a minute earlier: one product at a time 3535 us, linear 32-bit 141 us, 8-bit 173 us)
+one question against 20,000 stored rows of 384: scores 1755 us, cosines 2119 us (best of 9, check 1427175)
+10 pieces, 6 layers, 32-bit: best 13808 us, check 952bc5a7     VmHWM: 88756 kB
+10 pieces, 6 layers, 8-bit: best 10650 us, check 369f39de      VmHWM: 23676 kB   (later runs: 12005, 10316)
+60 pieces, 6 layers, 32-bit: best 83073 us, check dd5d959b     VmHWM: 89472 kB
+60 pieces, 6 layers, 8-bit: best 77477 us, check 95c04d2e      VmHWM: 24368 kB   (later runs: 69023, 78231)
+200 pieces, 6 layers, 32-bit: best 315008 us, check 48a20ad2   VmHWM: 91416 kB   (later runs: 273799, 289083)
+200 pieces, 6 layers, 8-bit: best 251085 us, check a4eb794f    VmHWM: 26308 kB
+10 pieces, 12 layers, 8-bit: best 24766 us, check bd476633     VmHWM: 34248 kB
+60 pieces, 12 layers, 8-bit: best 151185 us, check 7fc50a9f    VmHWM: 34944 kB
+200 pieces, 12 layers, 8-bit: best 512534 us, check 42c427e0   VmHWM: 36888 kB
+10 pieces, 12 layers, 32-bit: best 35324 us, check cfeaeb62    VmHWM: 130360 kB
+60 pieces, 12 layers, 32-bit: best 164243 us, check cc4a38e6   VmHWM: 131072 kB
+200 pieces, 12 layers, 32-bit: best 551609 us, check 97ea5d05  VmHWM: 133016 kB

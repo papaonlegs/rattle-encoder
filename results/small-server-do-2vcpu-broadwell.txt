@@ -1,0 +1,32 @@
+== A small cloud server: DigitalOcean, 2 vCPU (Broadwell 2.3 GHz, AVX2 but no AVX-512), shared and busy; every run at nice 19. 2026-12-25T01:02Z
+ok   speed: the 32-bit kernel is at least 12 times faster than one product at a time
+ok   speed: the 8-bit kernel is at least 12 times faster than one product at a time
+111 passed, 0 failed
+16 x 384 -> 384: one product at a time 8046 us; linear 32-bit 216 us, 10897 million multiply-adds a second; 8-bit 502 us, 4693 million
+one question against 20,000 stored rows of 384: scores 1703 us, cosines 2281 us (best of 9, check 1427175)
+10 pieces, 6 layers, 8-bit: best 28364 us, check 369f39de
+   VmHWM:	   23616 kB
+10 pieces, 6 layers, 32-bit: best 54714 us, check 952bc5a7
+   VmHWM:	   88708 kB
+60 pieces, 6 layers, 8-bit: best 220869 us, check 95c04d2e
+   VmHWM:	   24312 kB
+200 pieces, 6 layers, 8-bit: best 294185 us, check a4eb794f
+   VmHWM:	   26252 kB
+10 pieces, 12 layers, 8-bit: best 44231 us, check bd476633
+   VmHWM:	   34188 kB
+60 pieces, 12 layers, 8-bit: best 183628 us, check 7fc50a9f
+   VmHWM:	   34888 kB
+read and checked in 45083 us; a pass of 6 pieces in 9689 us; 6 layers, 8-bit, Mean, check 3157ddc2
+   VmHWM:	   24548 kB
+the sum of 23451712 bytes in 4991 us (best of 7, 4470ed1162ccb5da)
+read and checked in 61146 us; a pass of 6 pieces in 20956 us; 12 layers, 8-bit, Mean, check 27ac2a0d
+   VmHWM:	   35120 kB
+the sum of 34271296 bytes in 7555 us (best of 7, 70458f7f226efb0e)
+
+== The same program twenty minutes earlier, at a load of 2.1 (00:39Z), also at nice 19
+16 x 384 -> 384: one product at a time 3682 us; linear 32-bit 150 us, 15688 million multiply-adds a second; 8-bit 167 us, 14078 million
+one question against 20,000 stored rows of 384: scores 1432 us, cosines 1786 us (best of 9, check 1427175)
+10 pieces, 6 layers, 8-bit: best 9692 us, check 369f39de    VmHWM: 23672 kB
+10 pieces, 6 layers, 32-bit: best 12728 us, check 952bc5a7    VmHWM: 88768 kB
+60 pieces, 6 layers, 8-bit: best 69940 us, check 95c04d2e    VmHWM: 24376 kB
+10 pieces, 12 layers, 8-bit: best 21291 us, check bd476633    VmHWM: 34244 kB

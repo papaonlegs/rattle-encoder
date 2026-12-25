@@ -1,0 +1,147 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, pos, ⊤, ◌*◌, ◌-◌, ◌-ℤ◌, ◌<◌, ◌≤◌, ◌≤ℤ◌, ◌≡◌
+from Rattle.rattle_encoder.crate.given use
+    inner-dot_small-given, inner-dot-given, inner-add_four-given, kernels-store_some-given,
+    kernels-add_scaled-given, kernels-layer_norm-given, kernels-gelu-given, kernels-softmax-given,
+    kernels-normalise-given, kernels-scale-given, kernels-linear-given, kernels-quantise-given,
+    kernels-linear_small-given, inner-dot_bytes-given, scores-scores-given, scores-cosines-given
+
+-- Every `while` here steps a counter up to a bound, so its measure is what is
+-- left. The inner loops also say that the counter stays inside, which is what
+-- their loads without a test need.
+
+abbrev pub inner-dot_small {𝓁} : inner-dot_small-given {𝓁, _}
+inner-dot_small = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub inner-dot {𝓁} : inner-dot-given {𝓁, _}
+inner-dot = record {
+  wide = λ now. now.i ≤ now.n;
+  wide-measure = λ now. now.n - now.i;
+  rest = λ now. now.i ≤ now.n;
+  rest-measure = λ now. now.n - now.i;
+}
+
+abbrev pub inner-add_four {𝓁} : inner-add_four-given {𝓁, _}
+inner-add_four = record {
+  wide = λ now. (now.j ≤ now.n) × (length now.y.old ≡ length now.args.y.old);
+  wide-measure = λ now. now.n - now.j;
+  rest = λ now. (now.j ≤ now.n) × (length now.y.old ≡ length now.args.y.old);
+  rest-measure = λ now. now.n - now.j;
+}
+
+abbrev pub kernels-store_some {𝓁} : kernels-store_some-given {𝓁, _}
+kernels-store_some = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.left - now.k;
+}
+
+abbrev pub kernels-add_scaled {𝓁} : kernels-add_scaled-given {𝓁, _}
+kernels-add_scaled = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kernels-layer_norm {𝓁} : kernels-layer_norm-given {𝓁, _}
+kernels-layer_norm = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. now.n - now.i;
+  loop-i-3 = λ now. ⊤;
+  loop-i-3-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kernels-gelu {𝓁} : kernels-gelu-given {𝓁, _}
+kernels-gelu = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kernels-softmax {𝓁} : kernels-softmax-given {𝓁, _}
+kernels-softmax = record {
+  loop-lane = λ now. ⊤;
+  loop-lane-measure = λ now. length now.lane-iterator;
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. now.n - now.i;
+  loop-i-3 = λ now. ⊤;
+  loop-i-3-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kernels-normalise {𝓁} : kernels-normalise-given {𝓁, _}
+kernels-normalise = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kernels-scale {𝓁} : kernels-scale-given {𝓁, _}
+kernels-scale = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kernels-linear {𝓁} : kernels-linear-given {𝓁, _}
+kernels-linear = record {
+  loop-t = λ now. ⊤;
+  loop-t-measure = λ now. now.rows - now.t;
+  loop-first = λ now. 1 ≤ now.together;
+  loop-first-measure = λ now. now.rows - now.first;
+  loop-i = λ now. (now.first < now.last) × (now.last ≤ now.rows);
+  loop-i-measure = λ now. now.n_in - now.i;
+  loop-t-2 = λ now. (now.first < now.last) × (now.last ≤ now.rows);
+  loop-t-2-measure = λ now. now.last - now.t;
+}
+
+abbrev pub kernels-quantise {𝓁} : kernels-quantise-given {𝓁, _}
+kernels-quantise = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-lane = λ now. ⊤;
+  loop-lane-measure = λ now. length now.lane-iterator;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kernels-linear_small {𝓁} : kernels-linear_small-given {𝓁, _}
+kernels-linear_small = record {
+  loop-first = λ now. ⊤;
+  loop-first-measure = λ now. now.rows - now.first;
+  loop-t = λ now. (now.first < now.last) × (now.last ≤ now.rows);
+  loop-t-measure = λ now. now.last - now.t;
+  loop-o = λ now. (now.first < now.last) × (now.last ≤ now.rows);
+  loop-o-measure = λ now. now.n_out - now.o;
+  loop-k = λ now. (now.first < now.last) × (now.last ≤ now.rows) × (now.o < now.n_out);
+  loop-k-measure = λ now. now.count - now.k;
+  loop-k-2 = λ now. (now.first < now.last) × (now.last ≤ now.rows);
+  loop-k-2-measure = λ now. now.count - now.k;
+  loop-o-2 = λ now. (now.first < now.last) × (now.last ≤ now.rows);
+  loop-o-2-measure = λ now. now.n_out - now.o;
+}
+
+abbrev pub inner-dot_bytes {𝓁} : inner-dot_bytes-given {𝓁, _}
+inner-dot_bytes = record {
+  loop-i = λ now. (now.i ≤ now.n) × (pos 0 -ℤ pos (16384 * now.i) ≤ℤ now.sum) × (now.sum ≤ℤ pos (16384 * now.i));
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+-- One score is added for each row, so there are as many scores as rows.
+
+abbrev pub scores-scores {𝓁} : scores-scores-given {𝓁, _}
+scores-scores = record {
+  loop-row = λ now. (length now.out ≡ now.row) × (now.row ≤ now.rows);
+  loop-row-measure = λ now. now.rows - now.row;
+}
+
+abbrev pub scores-cosines {𝓁} : scores-cosines-given {𝓁, _}
+scores-cosines = record {
+  loop-row = λ now. (length now.out ≡ now.row) × (now.row ≤ now.rows);
+  loop-row-measure = λ now. now.rows - now.row;
+}

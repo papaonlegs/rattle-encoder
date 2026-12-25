@@ -1,0 +1,81 @@
+//! Makes our model file of a published safetensors file. No Python is needed.
+//!
+//!   convert IN.safetensors OUT HEADS mean|first 32|8
+//!
+//! HEADS is `num_attention_heads` of the model's config.json. `mean` or `first`
+//! is how the model pools, from its 1_Pooling/config.json. 8 makes the matrices
+//! and the word table 8-bit numbers with a step for each row.
+
+#![targets("x86_64-linux")]
+
+use std::string::String;
+use std::vec::Vec;
+
+use rattle_encoder::{Pooling, Tensors, convert, to_bytes};
+
+fn word(given: &Vec<String>, at: usize) -> &str {
+    match given.get(at) {
+        Some(text) => text.as_str(),
+        None => "",
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let Ok(given) = std::env::try_args() else {
+        return 2;
+    };
+    let given: Vec<String> = given.collect();
+    let heads = word(&given, 3).parse::<usize>().unwrap_or(0);
+    let pooling = match word(&given, 4) {
+        "mean" => Pooling::Mean,
+        "first" => Pooling::First,
+        _ => {
+            println!("convert IN.safetensors OUT HEADS mean|first 32|8");
+            return 2;
+        }
+    };
+    let small = match word(&given, 5) {
+        "8" => true,
+        "32" => false,
+        _ => {
+            println!("convert IN.safetensors OUT HEADS mean|first 32|8");
+            return 2;
+        }
+    };
+    let Ok(bytes) = std::fs::read(word(&given, 1)) else {
+        println!("can't read {}", word(&given, 1));
+        return 2;
+    };
+    let tensors = match Tensors::read(bytes.as_slice()) {
+        Ok(tensors) => tensors,
+        Err(why) => {
+            println!("no safetensors file: {:?}", why);
+            return 1;
+        }
+    };
+    let model = match convert(&tensors, heads, pooling, small) {
+        Ok(model) => model,
+        Err(why) => {
+            println!("no model of this encoder's kind: {:?}", why);
+            return 1;
+        }
+    };
+    let shape = model.shape();
+    let out = to_bytes(&model);
+    println!("{} layers, {} wide, {} heads, {} inside, {} words, {} places; {} bytes", shape.layers, shape.hidden, shape.heads, shape.inner, shape.vocabulary, shape.positions, out.len());
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if line.starts_with("VmHWM") {
+                println!("most memory in use, {}, for a file of {} bytes", line, bytes.len());
+            }
+        }
+    }
+    match std::fs::write(word(&given, 2), out.as_slice()) {
+        Ok(()) => 0,
+        Err(_) => {
+            println!("can't write {}", word(&given, 2));
+            2
+        }
+    }
+}

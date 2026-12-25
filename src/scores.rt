@@ -1,0 +1,111 @@
+//! One vector against many stored ones, all as 8-bit numbers.
+
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+use std::vec::Vec;
+
+use crate::inner;
+use crate::kernels::{at, load, within};
+
+/// The widest row that `scores` takes: 65,536 products of at most 16,384 each
+/// stay below 2^31.
+pub const MAX_WIDTH: usize = 65536;
+
+/// A vector as 8-bit numbers: its largest number becomes 127 or -127, and the
+/// others keep their share of it. The direction stays, the length doesn't.
+///
+/// All zeros, which `cosines` finds close to nothing, for a vector of zeros and
+/// for one with a number that is infinite or no number.
+#[total]
+pub fn pack(vector: &[f32]) -> Vec<i8> {
+    let n = vector.len();
+    if !within(vector, f32::MAX) {
+        let mut nothing: Vec<i8> = Vec::new();
+        nothing.resize(n, 0i8);
+        return nothing;
+    }
+    let blocks = n.saturating_add(7) / 8;
+    let mut top = f32x8::splat(1e-30f32);
+    for block in 0..blocks {
+        top = top.simd_max(load(vector, block.wrapping_mul(8)).abs());
+    }
+    let mut most = 1e-30f32;
+    let lanes = top.to_array();
+    for lane in lanes.iter() {
+        if *lane > most {
+            most = *lane;
+        }
+    }
+    let by = f32x8::splat(127.0f32) / f32x8::splat(most);
+    let mut out: Vec<i8> = Vec::with_capacity(blocks.saturating_mul(8));
+    for block in 0..blocks {
+        let whole = (load(vector, block.wrapping_mul(8)) * by).round().cast::<i32>().cast::<i8>();
+        out.extend_from_slice(&whole.to_array());
+    }
+    out.truncate(n);
+    out
+}
+
+/// The sum of the products of `question` and each of the first `rows` rows of
+/// `stored`, which are `width` numbers each: one score for each row, in their
+/// order. A row that isn't all inside `stored` scores 0, and so does every
+/// row if `question` is no `width` long or `width` is over `MAX_WIDTH`.
+///
+/// The sums can't overflow: a product of two 8-bit numbers is at most 16,384,
+/// and `MAX_WIDTH` of them stay below 2^31.
+#[total]
+pub fn scores(question: &[i8], stored: &[i8], width: usize, rows: usize) -> Vec<i32>
+    ensures { length result ≡ rows }
+{
+    let mut out: Vec<i32> = Vec::new();
+    let fits = question.len() == width && width <= MAX_WIDTH;
+    let mut row: usize = 0;
+    while row < rows {
+        let from = row.saturating_mul(width);
+        let score = match stored.get(from..from.saturating_add(width)) {
+            Some(one) => {
+                if fits && width <= one.len() && width <= question.len() {
+                    inner::dot_bytes(question, one, width)
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        out.push(score);
+        row += 1;
+    }
+    out
+}
+
+/// The cosine of the angle between `question` and each of the first `rows`
+/// rows of `stored`, from -1 to 1: `scores` divided by both lengths. A row of
+/// zeros, or one that isn't there, gives 0. So does every row, without an
+/// error, if `question` is no `width` long or `width` is over `MAX_WIDTH`.
+#[total]
+pub fn cosines(question: &[i8], stored: &[i8], width: usize, rows: usize) -> Vec<f32>
+    ensures { length result ≡ rows }
+{
+    let mut out: Vec<f32> = Vec::new();
+    let fits = question.len() == width && width <= MAX_WIDTH;
+    let mine: i32 = if fits && width <= question.len() { inner::dot_bytes(question, question, width) } else { 0 };
+    let mut row: usize = 0;
+    while row < rows {
+        let from = row.saturating_mul(width);
+        let (both, its) = match stored.get(from..from.saturating_add(width)) {
+            Some(one) => {
+                if fits && width <= one.len() && width <= question.len() {
+                    (inner::dot_bytes(question, one, width), inner::dot_bytes(one, one, width))
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        };
+        let lengths = (i32x8::splat(mine).cast::<f32>() * i32x8::splat(its).cast::<f32>()).sqrt();
+        let cosine = i32x8::splat(both).cast::<f32>() / lengths.simd_max(f32x8::splat(1.0f32));
+        out.push(at(&cosine.to_array(), 0));
+        row += 1;
+    }
+    out
+}

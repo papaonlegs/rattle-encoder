@@ -1,0 +1,455 @@
+//! The kernels, on 8 floats at a time.
+//!
+//! Every read and write of a slice goes through `get`, a load pads with zeros
+//! past the end, and float arithmetic is on `Simd` lanes, which may hold a
+//! NaN. So a wrong length gives wrong numbers or zeros, never a read outside.
+
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+use std::vec::Vec;
+
+use crate::inner;
+
+/// The 8 floats at `at`, with zeros past the end.
+#[inline(always)]
+#[total]
+pub fn load(xs: &[f32], at: usize) -> f32x8 {
+    match xs.get(at..) {
+        Some(rest) => f32x8::load_or(rest, f32x8::splat(0.0f32)),
+        None => f32x8::splat(0.0f32),
+    }
+}
+
+/// The 8 floats at `at`, with `or` past the end.
+#[inline(always)]
+#[total]
+pub fn load_or(xs: &[f32], at: usize, or: f32) -> f32x8 {
+    match xs.get(at..) {
+        Some(rest) => f32x8::load_or(rest, f32x8::splat(or)),
+        None => f32x8::splat(or),
+    }
+}
+
+/// Writes the 8 lanes at `at`, if all fit.
+#[inline(always)]
+#[total]
+pub fn store(out: &mut [f32], at: usize, lanes: f32x8) {
+    let Some(rest) = out.get_mut(at..) else {
+        return;
+    };
+    if rest.len() >= 8 {
+        lanes.copy_to_slice(rest);
+    }
+}
+
+/// `xs[start .. start + len]`, or nothing if that isn't inside.
+#[inline(always)]
+#[total]
+pub fn part(xs: &[f32], start: usize, len: usize) -> &[f32] {
+    match xs.get(start..start.wrapping_add(len)) {
+        Some(inside) => inside,
+        None => &[],
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn put(out: &mut [f32], at: usize, value: f32) {
+    if let Some(slot) = out.get_mut(at) {
+        *slot = value;
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn at(xs: &[f32], i: usize) -> f32 {
+    match xs.get(i) {
+        Some(x) => *x,
+        None => 0.0f32,
+    }
+}
+
+/// Whether every number is within `most` either way. One that is no number isn't.
+#[total]
+pub(crate) fn within(xs: &[f32], most: f32) -> bool {
+    let most = f32x8::splat(most);
+    for block in 0..xs.len().saturating_add(7) / 8 {
+        if !load(xs, block.wrapping_mul(8)).abs().simd_le(most).all() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes the first `left` lanes at `at`.
+#[inline(always)]
+#[total]
+fn store_some(out: &mut [f32], at_place: usize, lanes: f32x8, left: usize) {
+    if left >= 8 {
+        store(out, at_place, lanes);
+    } else {
+        let from = lanes.to_array();
+        let mut k: usize = 0;
+        while k < left {
+            put(out, at_place.wrapping_add(k), at(&from, k));
+            k += 1;
+        }
+    }
+}
+
+/// Row `row` of `w`, whose rows have `n` numbers, and `x[row]`. Where either
+/// is missing, `or` and 0.
+#[inline(always)]
+#[total]
+fn row_and_factor<'a>(w: &'a [f32], n: usize, row: usize, x: &[f32], or: &'a [f32]) -> (&'a [f32], f32) {
+    let start = row.wrapping_mul(n);
+    match (x.get(row), w.get(start..start.wrapping_add(n))) {
+        (Some(factor), Some(found)) => (found, *factor),
+        _ => (or, 0.0f32),
+    }
+}
+
+/// `y += x[i] * w[i] + .. + x[i + 3] * w[i + 3]`, where `w[i]` is row `i` of
+/// `w` and has `n` numbers, as `y` has. Rows past the end of `x` add nothing.
+#[inline]
+#[total]
+pub fn mix(y: &mut [f32], w: &[f32], n: usize, i: usize, x: &[f32]) {
+    let w0 = part(w, i.wrapping_mul(n), n);
+    let (w0, c0) = row_and_factor(w, n, i, x, w0);
+    let (w1, c1) = row_and_factor(w, n, i.wrapping_add(1), x, w0);
+    let (w2, c2) = row_and_factor(w, n, i.wrapping_add(2), x, w0);
+    let (w3, c3) = row_and_factor(w, n, i.wrapping_add(3), x, w0);
+    if n <= y.len() && n <= w0.len() && n <= w1.len() && n <= w2.len() && n <= w3.len() {
+        inner::add_four(y, w0, w1, w2, w3, [c0, c1, c2, c3], n);
+    }
+}
+
+/// `out[t] = bias + sum over i of x[t][i] * w[i]` for `rows` inputs of `n_in`
+/// numbers. `w` has a row of `n_out` numbers for each input, which is the
+/// transpose of how the models are published. `together` rows of `out` are
+/// worked on at a time, to keep them in a near cache.
+#[total]
+pub fn linear(x: &[f32], rows: usize, n_in: usize, w: &[f32], bias: &[f32], n_out: usize, out: &mut [f32], together: usize) {
+    let mut t: usize = 0;
+    while t < rows {
+        let start = t.wrapping_mul(n_out);
+        if let Some(row) = out.get_mut(start..start.wrapping_add(n_out)) {
+            if bias.len() == row.len() {
+                row.copy_from_slice(bias);
+            } else {
+                row.fill(0.0f32);
+            }
+        }
+        t += 1;
+    }
+    let together = together.max(1);
+    let mut first: usize = 0;
+    while first < rows {
+        let last = first.saturating_add(together).min(rows);
+        let mut i: usize = 0;
+        while i < n_in {
+            let mut t = first;
+            while t < last {
+                let start = t.wrapping_mul(n_out);
+                if let Some(y) = out.get_mut(start..start.wrapping_add(n_out)) {
+                    mix(y, w, n_out, i, part(x, t.wrapping_mul(n_in), n_in));
+                }
+                t += 1;
+            }
+            i = i.saturating_add(4);
+        }
+        first = last;
+    }
+}
+
+/// The sum of `a[i] * b[i]` over the shorter of the two.
+#[inline]
+#[total]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n <= a.len() && n <= b.len() {
+        inner::dot(a, b, n)
+    } else {
+        0.0f32
+    }
+}
+
+/// `xs[i] += ys[i] * by` over the shorter of the two.
+#[total]
+pub fn add_scaled(xs: &mut [f32], ys: &[f32], by: f32) {
+    let n = xs.len().min(ys.len());
+    let by = f32x8::splat(by);
+    let mut i: usize = 0;
+    while i < n {
+        let sum = load(ys, i).mul_add(by, load(xs, i));
+        store_some(xs, i, sum, n.saturating_sub(i));
+        i += 8;
+    }
+}
+
+/// `count` as a float in each lane.
+#[inline]
+#[total]
+fn lanes_of(count: usize) -> f32x8 {
+    let count: u32 = match u32::try_from(count) {
+        Ok(n) => n,
+        Err(_) => u32::MAX,
+    };
+    i32x8::splat(count.cast_signed()).cast::<f32>()
+}
+
+/// Layer normalisation of one row in place: `(x - mean) / sqrt(var + eps) *
+/// gain + shift`. The row's length should be a multiple of 8.
+#[total]
+pub fn layer_norm(row: &mut [f32], gain: &[f32], shift: &[f32]) {
+    let n = row.len();
+    let zero = f32x8::splat(0.0f32);
+    let count = lanes_of(n);
+    let mut sum = zero;
+    let mut i: usize = 0;
+    while i < n {
+        sum = sum + load(row, i);
+        i += 8;
+    }
+    let mean = f32x8::splat(sum.reduce_sum()) / count;
+    let mut squares = zero;
+    let mut i: usize = 0;
+    while i < n {
+        // Lanes past the end would count `mean` squared: the length is a multiple of 8.
+        let d = load_or(row, i, 0.0f32) - mean;
+        squares = d.mul_add(d, squares);
+        i += 8;
+    }
+    let var = f32x8::splat(squares.reduce_sum()) / count;
+    let scale = f32x8::splat(1.0f32) / (var + f32x8::splat(1e-12f32)).sqrt();
+    let mut i: usize = 0;
+    while i < n {
+        let d = (load(row, i) - mean) * scale;
+        store(row, i, d.mul_add(load(gain, i), load(shift, i)));
+        i += 8;
+    }
+}
+
+/// erf of lanes that aren't negative (Abramowitz and Stegun 7.1.26, within 1.5e-7).
+#[inline]
+#[total]
+fn erf_of_positive(x: f32x8) -> f32x8 {
+    let one = f32x8::splat(1.0f32);
+    let t = one / x.mul_add(f32x8::splat(0.3275911f32), one);
+    let mut poly = f32x8::splat(1.061405429f32);
+    poly = poly.mul_add(t, f32x8::splat(-1.453152027f32));
+    poly = poly.mul_add(t, f32x8::splat(1.421413741f32));
+    poly = poly.mul_add(t, f32x8::splat(-0.284496736f32));
+    poly = poly.mul_add(t, f32x8::splat(0.254829592f32));
+    let tail = (poly * t) * (-(x * x)).exp();
+    one - tail
+}
+
+/// GELU in place, the exact form with erf: `x / 2 * (1 + erf(x / sqrt 2))`.
+#[total]
+pub fn gelu(xs: &mut [f32]) {
+    let n = xs.len();
+    let half = f32x8::splat(0.5f32);
+    let root = f32x8::splat(0.70710678f32);
+    let mut i: usize = 0;
+    while i < n {
+        let x = load(xs, i);
+        let size = x.abs();
+        // x * erf(x / r) = |x| * erf(|x| / r), as erf is odd.
+        let y = half * size.mul_add(erf_of_positive(size * root), x);
+        store_some(xs, i, y, n.saturating_sub(i));
+        i += 8;
+    }
+}
+
+/// Softmax of one row in place. The largest number is looked for from the row's
+/// own first one, and what fills up the last lanes is never added to the sum, so
+/// there is no finite number so low that the row would lose to the filling. A
+/// row with a number that isn't finite gives numbers that aren't; `encode`
+/// never has such a row.
+#[total]
+pub fn softmax(row: &mut [f32]) {
+    let n = row.len();
+    let first = at(row, 0);
+    let mut top = f32x8::splat(first);
+    let mut i: usize = 0;
+    while i < n {
+        top = top.simd_max(load_or(row, i, first));
+        i += 8;
+    }
+    let mut best = first;
+    let lanes = top.to_array();
+    for lane in lanes.iter() {
+        if *lane > best {
+            best = *lane;
+        }
+    }
+    let best = f32x8::splat(best);
+    let mut sum = f32x8::splat(0.0f32);
+    let mut i: usize = 0;
+    while i < n {
+        let e = (load_or(row, i, first) - best).exp();
+        store_some(row, i, e, n.saturating_sub(i));
+        // Read back, with zeros past the end.
+        sum = sum + load(row, i);
+        i += 8;
+    }
+    let scale = f32x8::splat(1.0f32) / f32x8::splat(sum.reduce_sum());
+    let mut i: usize = 0;
+    while i < n {
+        let y = load(row, i) * scale;
+        store_some(row, i, y, n.saturating_sub(i));
+        i += 8;
+    }
+}
+
+/// Divides the row by its length, so that its squares sum to 1.
+#[total]
+pub fn normalise(row: &mut [f32]) {
+    let n = row.len();
+    let mut squares = f32x8::splat(0.0f32);
+    let mut i: usize = 0;
+    while i < n {
+        let x = load(row, i);
+        squares = x.mul_add(x, squares);
+        i += 8;
+    }
+    let length = f32x8::splat(squares.reduce_sum()).sqrt().simd_max(f32x8::splat(1e-12f32));
+    let scale = f32x8::splat(1.0f32) / length;
+    let mut i: usize = 0;
+    while i < n {
+        store(row, i, load(row, i) * scale);
+        i += 8;
+    }
+}
+
+/// `xs[i] *= by`.
+#[total]
+pub fn scale(xs: &mut [f32], by: f32) {
+    let n = xs.len();
+    let by = f32x8::splat(by);
+    let mut i: usize = 0;
+    while i < n {
+        let y = load(xs, i) * by;
+        store_some(xs, i, y, n.saturating_sub(i));
+        i += 8;
+    }
+}
+
+/// `1 / sqrt(n)`.
+#[total]
+pub fn inverse_root(n: usize) -> f32 {
+    let lanes = (f32x8::splat(1.0f32) / lanes_of(n).sqrt()).to_array();
+    at(&lanes, 0)
+}
+
+// ---- 8-bit weights
+
+/// What `linear_small` keeps between calls.
+#[derive(Drop)]
+pub struct Scratch {
+    pub whole: Vec<i16>,
+    pub steps: Vec<f32>,
+    pub sums: Vec<i32>,
+}
+
+impl Scratch {
+    #[total]
+    pub fn new() -> Scratch {
+        Scratch { whole: Vec::new(), steps: Vec::new(), sums: Vec::new() }
+    }
+}
+
+/// The inputs become whole numbers within this, so 12 bits. A sum of 8192
+/// products of such a number and a weight still fits 32 bits.
+const TOP: f32 = 2047.0f32;
+
+/// Adds one row to `to` as 12-bit numbers, and gives what one step is worth.
+#[total]
+pub fn quantise(row: &[f32], to: &mut Vec<i16>) -> f32 {
+    let n = row.len();
+    let mut top = f32x8::splat(1e-20f32);
+    let mut i: usize = 0;
+    while i < n {
+        top = top.simd_max(load(row, i).abs());
+        i += 8;
+    }
+    let mut best = 1e-20f32;
+    let lanes = top.to_array();
+    for lane in lanes.iter() {
+        if *lane > best {
+            best = *lane;
+        }
+    }
+    let step = f32x8::splat(best) / f32x8::splat(TOP);
+    let by = f32x8::splat(1.0f32) / step;
+    let before = to.len();
+    let mut i: usize = 0;
+    while i < n {
+        let whole = (load(row, i) * by).round().cast::<i32>().cast::<i16>().to_array();
+        to.extend_from_slice(&whole);
+        i += 8;
+    }
+    to.truncate(before.wrapping_add(n));
+    at(&step.to_array(), 0)
+}
+
+/// `out[t][o] = bias[o] + steps[o] * (w[o] · x[t])` with 8-bit weights: a row
+/// of `n_in` for each output, as the models are published, and one step for
+/// each of these rows. Each input row is turned into 12-bit numbers of its own
+/// step first, 8 rows at a time. `n_in` may be 8192 at most.
+#[total]
+pub fn linear_small(x: &[f32], rows: usize, n_in: usize, w: &[i8], steps: &[f32], bias: &[f32], n_out: usize, out: &mut [f32], scratch: &mut Scratch) {
+    let mut first: usize = 0;
+    while first < rows {
+        let last = first.saturating_add(8).min(rows);
+        let count = last.saturating_sub(first);
+        scratch.whole.clear();
+        scratch.steps.clear();
+        let mut t = first;
+        while t < last {
+            let step = quantise(part(x, t.wrapping_mul(n_in), n_in), &mut scratch.whole);
+            scratch.steps.push(step);
+            t += 1;
+        }
+        scratch.sums.clear();
+        scratch.sums.resize(count.wrapping_mul(n_out).wrapping_add(8), 0i32);
+        let mut o: usize = 0;
+        while o < n_out {
+            let from = o.wrapping_mul(n_in);
+            if let Some(weights) = w.get(from..from.wrapping_add(n_in)) {
+                let mut k: usize = 0;
+                while k < count {
+                    let start = k.wrapping_mul(n_in);
+                    if let Some(input) = scratch.whole.get(start..start.wrapping_add(n_in)) {
+                        if n_in <= weights.len() && n_in <= input.len() {
+                            let sum = inner::dot_small(weights, input, n_in);
+                            if let Some(slot) = scratch.sums.get_mut(k.wrapping_mul(n_out).wrapping_add(o)) {
+                                *slot = sum;
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            o += 1;
+        }
+        let mut k: usize = 0;
+        while k < count {
+            let step = f32x8::splat(at(scratch.steps.as_slice(), k));
+            let start = first.wrapping_add(k).wrapping_mul(n_out);
+            let mut o: usize = 0;
+            while o < n_out {
+                let sums = match scratch.sums.get(k.wrapping_mul(n_out).wrapping_add(o)..) {
+                    Some(rest) => i32x8::load_or(rest, i32x8::splat(0i32)),
+                    None => i32x8::splat(0i32),
+                };
+                let y = sums.cast::<f32>().mul_add(step * load(steps, o), load(bias, o));
+                store_some(out, start.wrapping_add(o), y, n_out.saturating_sub(o));
+                o = o.saturating_add(8);
+            }
+            k += 1;
+        }
+        first = last;
+    }
+}

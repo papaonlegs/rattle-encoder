@@ -1,0 +1,109 @@
+PROOF: an inner loop loads 8 floats where 7 are left
+      error: `inner-add_four` has goals that its tactic doesn't prove
+          goal from_slice_unchecked-sum-requires, line 64 : ⟦N ≤ length slice.now⟧ where slice = index.result
+          goal from_slice_unchecked-requires, line 65 : ⟦N ≤ length slice.now⟧ where slice = index-2.result
+      build exit 1
+PROOF: a loop that doesn't step
+      error: `kernels-scale` has goals that its tactic doesn't prove
+          goal loop-i-smaller, line 316 : (kernels-scale.loop-i-measure { args = { xs = args.xs.old; by = args.by; }; xs = borrow-store_some.new; n = len-n.
+      build exit 1
+PROOF: scores skips every second row
+      error: `scores-scores` has goals that its tactic doesn't prove
+          goal loop-row-preserved, line 55 : scores-scores.loop-row { this-call = this-call; args = args; question = args.question; stored = args.stored; wi
+      build exit 1
+TEST: 8-bit weights use the first row's step for all rows
+      build exit 0
+      FAIL linear, 8-bit with a step for each row, 5 x 384 -> 1536, against floats
+      FAIL linear, 8-bit with a step for each row, 3 x 10 -> 24, against floats
+      FAIL linear, 8-bit with a step for each row, 7 x 13 -> 20, against floats
+      FAIL linear, 8-bit with a step for each row, 9 x 1536 -> 384, against floats
+TEST: the first row is never the vector
+      build exit 0
+      FAIL the mean of the rows and the first row are different vectors
+      110 passed, 1 failed
+TEST: the sum of a file isn't compared
+      build exit 0
+      FAIL file, 32-bit: one changed bit in the weights
+      FAIL file, 32-bit: one changed bit in the last byte
+      FAIL file, 32-bit: two blocks of 32 bytes that changed places
+      FAIL file, 8-bit: one changed bit in the weights
+TEST: the length of a file isn't compared
+      build exit 0
+      FAIL file, 32-bit: one byte more
+      FAIL file, 32-bit: sizes that need another length
+      FAIL file, 8-bit: one byte more
+      FAIL file, 8-bit: sizes that need another length
+TEST: the sum doesn't see the order of its blocks
+      build exit 0
+      FAIL file, 32-bit: two blocks of 32 bytes that changed places
+      FAIL file, 8-bit: two blocks of 32 bytes that changed places
+      109 passed, 2 failed
+TEST: a float that is no number is let in
+      build exit 0
+      FAIL file, 32-bit: a float that is no number, and an infinite one
+      FAIL file, 8-bit: a float that is no number, and an infinite one
+      109 passed, 2 failed
+TEST: a published matrix isn't turned on its side
+      build exit 0
+      FAIL safetensors: words as they are, the first token type added to each place, matrices turned on their side
+      110 passed, 1 failed
+TEST: the token type isn't added to the places
+      build exit 0
+      FAIL safetensors: words as they are, the first token type added to each place, matrices turned on their side
+      110 passed, 1 failed
+TEST: a row wider than the limit is scored
+      build exit 0
+      FAIL scores: a wider row is refused
+      110 passed, 1 failed
+NOT CAUGHT: the 32-bit kernel is a plain loop over single floats (the compiler makes the same vector code of it: nothing is slower)
+      build exit 0
+      111 passed, 0 failed
+      (cases speed with this plant: linear 32-bit 166 us, 14141 million multiply-adds a second)
+TEST: the 32-bit kernel has a sum that every number waits for, so it can't be vector code
+      build exit 0
+      FAIL speed: the 32-bit kernel is at least 12 times faster than one product at a time
+      110 passed, 1 failed
+TEST: a head of a safetensors file may be followed by anything
+      build exit 0
+      FAIL safetensors refused: the last byte missing
+      110 passed, 1 failed
+
+== Later, after 16-bit floats and the proof about overflow were added:
+PROOF: the byte kernel takes rows of up to 200,000
+      error: `inner-dot_bytes` has goals that its tactic doesn't prove
+          goal overflow_add-sum, line 95 : InRange (int_sort i32) (loop-i.sum +ℤ (from.result *ℤ from-2.result))
+      build exit 1
+TEST: a 16-bit float's exponent is one too low
+      build exit 0
+      FAIL 16-bit floats: one, minus two, the smallest, the largest, a third, both zeros, and none for infinite ones
+      FAIL 16-bit floats: all 31,744 that aren't negative are in order, and the normal ones come back
+TEST: an infinite 16-bit float is let in
+      build exit 0
+      FAIL 16-bit floats: one, minus two, the smallest, the largest, a third, both zeros, and none for infinite ones
+      FAIL safetensors refused: an infinite 16-bit float
+
+== After the fixes of a review (the last one had been planted in the loader, whose check has moved into Model::new):
+TEST: a number outside the vocabulary reads what lies after the words
+      build exit 0
+      FAIL a number outside the vocabulary gives the numbers of a word of zeros (32-bit, Mean)
+      FAIL a number outside the vocabulary gives the numbers of a word of zeros (32-bit, First)
+      FAIL a number outside the vocabulary gives the numbers of a word of zeros (8-bit, Mean)
+      FAIL a number outside the vocabulary gives the numbers of a word of zeros (8-bit, First)
+TEST: a pass doesn't look at what its matrices give
+      build exit 0
+      FAIL weights so large that a pass overflows give a vector of zeros (32-bit, Mean)
+      FAIL weights so large that a pass overflows give a vector of zeros (32-bit, First)
+      FAIL weights so large that a pass overflows give a vector of zeros (8-bit, Mean)
+      FAIL weights so large that a pass overflows give a vector of zeros (8-bit, First)
+TEST: tensors that share bytes are let in
+      build exit 0
+      FAIL safetensors refused: a tensor that shares its bytes with the words
+      FAIL safetensors refused: a tensor that lies over the end of the words and the first place
+      FAIL safetensors refused: a tensor inside the words
+      145 passed, 3 failed
+TEST: a float that is no number is let in
+      build exit 0
+      FAIL a model isn't made of weights that are infinite or no number (32-bit, Mean)
+      FAIL a model isn't made of weights that are infinite or no number (32-bit, First)
+      FAIL a model isn't made of weights that are infinite or no number (8-bit, Mean)
+      FAIL a model isn't made of weights that are infinite or no number (8-bit, First)

@@ -1,0 +1,95 @@
+== After the fixes of a second review, 2026-12-25: DigitalOcean, 2 vCPU (Broadwell 2.3 GHz), shared. 165 checks passed. Then tools/real-check.sh:
+model name	: DO-Regular
+2
+== TaylorAI/bge-micro-v2 revision 3edf6d7de0faa426b09780416fe61009f26ae589 licence mit
+   model.safetensors: 34785664 bytes, sha256 792472b64c3ca1c725e55f6a9d2a58143d4ce6b3ffde05bf55bc8427cb3733c8
+   vocab.txt: 231508 bytes, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+   tokenizer.json: 711661 bytes, sha256 cb374d6bc042c22455946f4e09a89d29882a199fdaf8fb25be00dc8b8857a448
+   config.json: 745 bytes, sha256 86d7047bf568a9263c7020fb4950741b19b1df3de3539385d83d9e3df1e56c5b
+   pooling says: mean True, first row False; modules ['Transformer', 'Pooling']
+   the file holds 55 tensors of F16
+   PyTorch loads it as torch.float32; the reference runs it in 32-bit floats
+   hidden 384, heads 12, inner 1536, layers 3, vocabulary 30522, positions 512, gelu
+   43 made-up texts of 2 to 128 pieces
+-- 32-bit: converted in 0.46 s: 3 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 68964928 bytes
+most memory in use, VmHWM:	  222200 kB, for a file of 34785664 bytes
+   read and checked in 139475 us; a pass of 6 pieces in 6569 us; 3 layers, 32-bit, Mean, check 18405d1a
+      VmHWM:	   68880 kB
+      VmRSS:	   68880 kB
+   against PyTorch: lowest cosine 1.000000 (text 22, 15 pieces), mean 1.000000, largest difference of a number 2.4e-07
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999773, mean 0.999930
+   ok   every text at 0.999999 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0023 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 40
+   10 pieces: 7438 us; PyTorch on one thread 8136 us
+   50 pieces: 39806 us; PyTorch on one thread 19119 us
+   128 pieces: 76362 us; PyTorch on one thread 38773 us
+      VmHWM:	   73060 kB
+      VmRSS:	   73060 kB
+-- 8-bit: converted in 0.31 s: 3 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 18041920 bytes
+most memory in use, VmHWM:	  122768 kB, for a file of 34785664 bytes
+   read and checked in 33753 us; a pass of 6 pieces in 3088 us; 3 layers, 8-bit, Mean, check 29aa4591
+      VmHWM:	   19272 kB
+      VmRSS:	   19272 kB
+   against PyTorch: lowest cosine 0.999678 (text 27, 13 pieces), mean 0.999805, largest difference of a number 0.0086
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999481, mean 0.999735
+   ok   every text at 0.99 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0079 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 34
+   10 pieces: 4099 us; PyTorch on one thread 8136 us
+   50 pieces: 21394 us; PyTorch on one thread 19119 us
+   128 pieces: 57675 us; PyTorch on one thread 38773 us
+      VmHWM:	   23456 kB
+      VmRSS:	   23456 kB
+== sentence-transformers/all-MiniLM-L6-v2 revision 1110a243fdf4706b3f48f1d95db1a4f5529b4d41 licence apache-2.0
+   model.safetensors: 90868376 bytes, sha256 53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db
+   vocab.txt: 231508 bytes, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+   tokenizer.json: 466247 bytes, sha256 be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037
+   config.json: 612 bytes, sha256 953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41
+   pooling says: mean True, first row False; modules ['Transformer', 'Pooling', 'Normalize']
+   the file holds 104 tensors of F32, I64
+   PyTorch loads it as torch.float32; the reference runs it in 32-bit floats
+   hidden 384, heads 12, inner 1536, layers 6, vocabulary 30522, positions 512, gelu
+   43 made-up texts of 2 to 128 pieces
+-- 32-bit: converted in 0.56 s: 6 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 90258496 bytes
+most memory in use, VmHWM:	  317120 kB, for a file of 90868376 bytes
+   read and checked in 198908 us; a pass of 6 pieces in 9461 us; 6 layers, 32-bit, Mean, check d8d601be
+      VmHWM:	   89684 kB
+      VmRSS:	   89684 kB
+   against PyTorch: lowest cosine 1.000000 (text 41, 3 pieces), mean 1.000000, largest difference of a number 3.6e-07
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999850, mean 0.999967
+   ok   every text at 0.999999 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0030 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 41
+   10 pieces: 12264 us; PyTorch on one thread 19140 us
+   50 pieces: 54700 us; PyTorch on one thread 39697 us
+   128 pieces: 134228 us; PyTorch on one thread 79250 us
+      VmHWM:	   94168 kB
+      VmRSS:	   94168 kB
+-- 8-bit: converted in 0.37 s: 6 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 23451712 bytes
+most memory in use, VmHWM:	  183724 kB, for a file of 90868376 bytes
+   read and checked in 30239 us; a pass of 6 pieces in 7749 us; 6 layers, 8-bit, Mean, check 2b09ba09
+      VmHWM:	   24556 kB
+      VmRSS:	   24556 kB
+   against PyTorch: lowest cosine 0.996307 (text 39, 2 pieces), mean 0.999331, largest difference of a number 0.023
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.996009, mean 0.999289
+   ok   every text at 0.99 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0099 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 30
+   10 pieces: 8896 us; PyTorch on one thread 19140 us
+   50 pieces: 43186 us; PyTorch on one thread 39697 us
+   128 pieces: 118744 us; PyTorch on one thread 79250 us
+      VmHWM:	   28764 kB
+      VmRSS:	   28764 kB
+kept bge-micro-v2.8: 18041920 bytes, sha256 a37af199bf011449e8239f92ce567d0ec931ed086615c295ee438a4de400a8dc
+kept bge-micro-v2.32: 68964928 bytes, sha256 e4902b11cf2687fb9c21ea5a2cd2fa065f91d6081e6ca74f70dbe0c97abf382b
+kept bge-micro-v2.vocab.txt: 30522 lines, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+0 failed
+exit 0
+e4902b11cf2687fb9c21ea5a2cd2fa065f91d6081e6ca74f70dbe0c97abf382b  /tmp/new.32
+bge-micro-v2 32-bit: the same file and the same vectors of 43 texts, c9d9bea and now
+a37af199bf011449e8239f92ce567d0ec931ed086615c295ee438a4de400a8dc  /tmp/new.8
+bge-micro-v2 8-bit: the same file and the same vectors of 43 texts, c9d9bea and now
+18041920 bytes
+before (c9d9bea): 128 pieces, 3 layers, 8-bit: best 54287 us, check e61f5bf9 | 10 pieces, 3 layers, 8-bit: best 3809 us, check 6021692a | 200 pieces, 6 layers, 8-bit: best 192164 us, check a4eb794f
+after: 128 pieces, 3 layers, 8-bit: best 55793 us, check e61f5bf9 | 10 pieces, 3 layers, 8-bit: best 3723 us, check 6021692a | 200 pieces, 6 layers, 8-bit: best 179310 us, check a4eb794f
+before (c9d9bea): 128 pieces, 3 layers, 8-bit: best 56053 us, check e61f5bf9 | 10 pieces, 3 layers, 8-bit: best 3935 us, check 6021692a | 200 pieces, 6 layers, 8-bit: best 204496 us, check a4eb794f
+after: 128 pieces, 3 layers, 8-bit: best 50696 us, check e61f5bf9 | 10 pieces, 3 layers, 8-bit: best 5572 us, check 6021692a | 200 pieces, 6 layers, 8-bit: best 201219 us, check a4eb794f
+before (c9d9bea): 128 pieces, 3 layers, 8-bit: best 53056 us, check e61f5bf9 | 10 pieces, 3 layers, 8-bit: best 3893 us, check 6021692a | 200 pieces, 6 layers, 8-bit: best 187293 us, check a4eb794f
+after: 128 pieces, 3 layers, 8-bit: best 52758 us, check e61f5bf9 | 10 pieces, 3 layers, 8-bit: best 3906 us, check 6021692a | 200 pieces, 6 layers, 8-bit: best 167496 us, check a4eb794f

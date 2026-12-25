@@ -1,0 +1,399 @@
+//! A model as one flat file, written and read back with every check that
+//! the bytes allow.
+//!
+//! ```text
+//!   0  8  "RATTLENC"
+//!   8  4  version, 1
+//!  12  4  0: all weights are floats. 1: matrices and words are 8-bit, with a step for each row
+//!  16  4  0: the vector is the mean of the rows. 1: it is the first row
+//!  20 24  hidden, heads, inner, layers, vocabulary, positions (u32 each)
+//!  44  4  zero
+//!  48  8  the sum of everything after the head
+//!  56  8  the sum of the 56 bytes before this
+//!  64 ..  the floats, little-endian, filled up with zeros to a multiple of 8 of them
+//!  .. ..  the 8-bit numbers
+//! ```
+//!
+//! Nothing in the file says where a part is: the sizes in the head fix every
+//! length (`plan`), so the length that they need has to be the length that is
+//! there. The sum is quick and finds changed bytes; it is no cryptographic hash.
+
+use std::fs::File;
+use std::io::Read;
+use std::simd::prelude::*;
+use std::vec::Vec;
+
+use crate::model::{Damage, Model, Plan, Pooling, Shape, plan};
+
+pub const MAGIC: [u8; 8] = *b"RATTLENC";
+pub const VERSION: u32 = 1;
+/// The length of the head.
+pub const HEAD: usize = 64;
+/// The most that `Loader` asks for at a time.
+pub const BLOCK: usize = 1 << 20;
+
+/// A sum over 32 bytes at a time, in four lanes that don't wait for each
+/// other. About 4.5 GB a second on a 2.3 GHz Broadwell.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Sum {
+    lanes: [u64; 4],
+    count: u64,
+}
+
+#[total]
+#[inline(always)]
+fn stir(state: u64, word: u64) -> u64 {
+    (state ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+}
+
+impl Sum {
+    #[total]
+    pub fn new() -> Sum {
+        Sum { lanes: [0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4, 0x9ce4_8422_2325_cbf2, 0x2325_cbf2_9ce4_8422], count: 0 }
+    }
+
+    /// Adds bytes. Give all but the last lot in multiples of 32 bytes: what is
+    /// left over of a lot is added a byte at a time.
+    #[total]
+    pub fn add(&mut self, bytes: &[u8]) {
+        let [mut a, mut b, mut c, mut d] = self.lanes;
+        let mut rest = bytes;
+        for _ in 0..bytes.len() / 32 {
+            let Some((w0, after)) = rest.split_first_chunk::<8>() else {
+                break;
+            };
+            let Some((w1, after)) = after.split_first_chunk::<8>() else {
+                break;
+            };
+            let Some((w2, after)) = after.split_first_chunk::<8>() else {
+                break;
+            };
+            let Some((w3, after)) = after.split_first_chunk::<8>() else {
+                break;
+            };
+            a = stir(a, u64::from_le_bytes(*w0));
+            b = stir(b, u64::from_le_bytes(*w1));
+            c = stir(c, u64::from_le_bytes(*w2));
+            d = stir(d, u64::from_le_bytes(*w3));
+            rest = after;
+        }
+        for byte in rest.iter() {
+            a = stir(a, u64::from(*byte) | 0x100);
+        }
+        self.lanes = [a, b, c, d];
+        self.count = self.count.wrapping_add(bytes.len() as u64);
+    }
+
+    #[total]
+    pub fn value(&self) -> u64 {
+        let [a, b, c, d] = self.lanes;
+        let all = stir(stir(stir(stir(self.count, a), b), c), d);
+        all ^ (all >> 31)
+    }
+}
+
+/// The sum of some bytes.
+#[total]
+pub fn sum_of(bytes: &[u8]) -> u64 {
+    let mut sum = Sum::new();
+    sum.add(bytes);
+    sum.value()
+}
+
+#[total]
+fn put_u32(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&u32::try_from(value).unwrap_or(u32::MAX).to_le_bytes());
+}
+
+#[total]
+fn u32_at(bytes: &[u8], at: usize) -> usize {
+    match bytes.get(at..) {
+        Some(rest) => match rest.first_chunk::<4>() {
+            Some(four) => u32::from_le_bytes(*four) as usize,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+#[total]
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    match bytes.get(at..) {
+        Some(rest) => match rest.first_chunk::<8>() {
+            Some(eight) => u64::from_le_bytes(*eight),
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+/// The model as the bytes of its file.
+#[total]
+pub fn to_bytes(model: &Model) -> Vec<u8> {
+    let shape = model.shape();
+    let (floats, small) = model.weights();
+    let length = HEAD.saturating_add(floats.len().saturating_mul(4)).saturating_add(small.len());
+    let mut out: Vec<u8> = Vec::with_capacity(length);
+    out.extend_from_slice(&MAGIC);
+    put_u32(&mut out, VERSION as usize);
+    put_u32(&mut out, if shape.small { 1 } else { 0 });
+    put_u32(&mut out, match shape.pooling { Pooling::Mean => 0, Pooling::First => 1 });
+    put_u32(&mut out, shape.hidden);
+    put_u32(&mut out, shape.heads);
+    put_u32(&mut out, shape.inner);
+    put_u32(&mut out, shape.layers);
+    put_u32(&mut out, shape.vocabulary);
+    put_u32(&mut out, shape.positions);
+    put_u32(&mut out, 0);
+    // The two sums come last, when the rest is there.
+    out.resize(HEAD, 0u8);
+    for float in floats.iter() {
+        out.extend_from_slice(&float.to_bits().to_le_bytes());
+    }
+    for number in small.iter() {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    let body = match out.get(HEAD..) {
+        Some(body) => sum_of(body),
+        None => 0,
+    };
+    if let Some(place) = out.get_mut(48..56) {
+        place.copy_from_slice(&body.to_le_bytes());
+    }
+    let head = match out.get(..56) {
+        Some(front) => sum_of(front),
+        None => 0,
+    };
+    if let Some(place) = out.get_mut(56..64) {
+        place.copy_from_slice(&head.to_le_bytes());
+    }
+    out
+}
+
+/// How much room a list of `length` needs before `coming` more go in: none if
+/// they fit, or else as much again as it has, but never past `all`.
+#[total]
+fn step(length: usize, capacity: usize, coming: usize, all: usize) -> usize {
+    if capacity.saturating_sub(length) >= coming {
+        return 0;
+    }
+    length.max(coming).min(all.saturating_sub(length))
+}
+
+/// Reads a model block by block. `new` takes the head; then `feed` takes
+/// exactly `wants()` bytes at a time until `wants()` is 0; then `finish`.
+///
+/// The head's sizes alone reserve nothing: the lists grow as blocks come, to no
+/// more than twice what came or the model's size. A caller that knows how long
+/// the file is compares it with `length()` before the first block.
+#[derive(Drop)]
+pub struct Loader {
+    shape: Shape,
+    plan: Plan,
+    floats: Vec<f32>,
+    small: Vec<i8>,
+    sum: Sum,
+    written: u64,
+}
+
+impl Loader {
+    /// Reads the head, which is the first `HEAD` bytes of the file. Nothing is
+    /// reserved for the sizes it gives, as the file may be far shorter. Sizes
+    /// that need more than `model::MAX_BYTES` are refused with `Shape`.
+    #[total]
+    pub fn new(head: &[u8]) -> Result<Loader, Damage> {
+        if head.len() != HEAD || head.get(..8) != Some(MAGIC.as_slice()) {
+            return Err(Damage::NotAModel);
+        }
+        if u32_at(head, 8) != VERSION as usize {
+            return Err(Damage::Version);
+        }
+        let front = match head.get(..56) {
+            Some(front) => sum_of(front),
+            None => return Err(Damage::NotAModel),
+        };
+        if front != u64_at(head, 56) {
+            return Err(Damage::Shape);
+        }
+        let small = match u32_at(head, 12) {
+            0 => false,
+            1 => true,
+            _ => return Err(Damage::Shape),
+        };
+        let pooling = match u32_at(head, 16) {
+            0 => Pooling::Mean,
+            1 => Pooling::First,
+            _ => return Err(Damage::Shape),
+        };
+        let shape = Shape {
+            hidden: u32_at(head, 20),
+            heads: u32_at(head, 24),
+            inner: u32_at(head, 28),
+            layers: u32_at(head, 32),
+            vocabulary: u32_at(head, 36),
+            positions: u32_at(head, 40),
+            small,
+            pooling,
+        };
+        if !shape.fits() || u32_at(head, 44) != 0 {
+            return Err(Damage::Shape);
+        }
+        let plan = plan(&shape);
+        Ok(Loader { shape, plan, floats: Vec::new(), small: Vec::new(), sum: Sum::new(), written: u64_at(head, 48) })
+    }
+
+    /// Reserves room for the whole model, once the file is known to be as long
+    /// as `length()`, and so at most `MAX_BYTES`. Then every block goes where it stays, and the most memory
+    /// in use is the model and one block.
+    #[total]
+    fn reserve(&mut self) {
+        self.floats.reserve_exact(self.plan.floats);
+        self.small.reserve_exact(self.plan.small);
+    }
+
+    /// How long the whole file has to be, head included.
+    #[total]
+    pub fn length(&self) -> u64 {
+        (HEAD as u64).saturating_add(self.plan.bytes())
+    }
+
+    /// How many bytes `feed` takes next. 0 when all are there.
+    #[total]
+    pub fn wants(&self) -> usize {
+        let floats = self.plan.floats.saturating_sub(self.floats.len());
+        if floats > 0 {
+            return floats.saturating_mul(4).min(BLOCK);
+        }
+        self.plan.small.saturating_sub(self.small.len()).min(BLOCK)
+    }
+
+    /// Takes the next `wants()` bytes of the file.
+    #[total]
+    pub fn feed(&mut self, block: &[u8]) -> Result<(), Damage> {
+        if block.is_empty() || block.len() != self.wants() {
+            return Err(Damage::Length);
+        }
+        self.sum.add(block);
+        if self.floats.len() < self.plan.floats {
+            let more = step(self.floats.len(), self.floats.capacity(), block.len() / 4, self.plan.floats);
+            self.floats.reserve_exact(more);
+            let mut rest = block;
+            for _ in 0..block.len() / 4 {
+                let Some((four, after)) = rest.split_first_chunk::<4>() else {
+                    break;
+                };
+                self.floats.push(f32::from_bits(u32::from_le_bytes(*four)));
+                rest = after;
+            }
+            return Ok(());
+        }
+        let more = step(self.small.len(), self.small.capacity(), block.len(), self.plan.small);
+        self.small.reserve_exact(more);
+        let mut rest = block;
+        for _ in 0..block.len() / 32 {
+            let Some((group, after)) = rest.split_first_chunk::<32>() else {
+                break;
+            };
+            self.small.extend_from_slice(&u8x32::from_array(*group).cast_signed().to_array());
+            rest = after;
+        }
+        for byte in rest.iter() {
+            self.small.push(byte.cast_signed());
+        }
+        Ok(())
+    }
+
+    /// The model, if all of it came, the sum is the one that was written and
+    /// every float is finite.
+    #[total]
+    pub fn finish(self) -> Result<Model, Damage> {
+        if self.wants() != 0 {
+            return Err(Damage::Length);
+        }
+        if self.sum.value() != self.written {
+            return Err(Damage::Sum);
+        }
+        Model::new(self.shape, self.floats, self.small)
+    }
+}
+
+/// Reads a model from the bytes of its file.
+#[total]
+pub fn from_bytes(bytes: &[u8]) -> Result<Model, Damage> {
+    let head = match bytes.get(..HEAD) {
+        Some(head) => head,
+        None => return Err(Damage::NotAModel),
+    };
+    let mut loader = Loader::new(head)?;
+    if bytes.len() as u64 != loader.length() {
+        return Err(Damage::Length);
+    }
+    loader.reserve();
+    let mut at: usize = HEAD;
+    for _ in 0..bytes.len() {
+        let wanted = loader.wants();
+        if wanted == 0 {
+            break;
+        }
+        match bytes.get(at..at.saturating_add(wanted)) {
+            Some(block) => loader.feed(block)?,
+            None => return Err(Damage::Length),
+        }
+        at = at.saturating_add(wanted);
+    }
+    loader.finish()
+}
+
+/// Why a file gave no model.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unread {
+    /// It can't be opened or read.
+    NoFile,
+    Damaged(Damage),
+}
+
+/// Reads a model from a file, a block at a time. The length is compared with
+/// what the head needs before anything else is read or reserved.
+#[partial]
+#[unconfined]
+pub fn read(path: &str) -> Result<Model, Unread> {
+    let Ok(mut file) = File::open(path) else {
+        return Err(Unread::NoFile);
+    };
+    let Ok(about) = file.metadata() else {
+        return Err(Unread::NoFile);
+    };
+    let mut head = [0u8; HEAD];
+    if file.read_exact(&mut head).is_err() {
+        return Err(Unread::Damaged(Damage::NotAModel));
+    }
+    let mut loader = match Loader::new(&head) {
+        Ok(loader) => loader,
+        Err(damage) => return Err(Unread::Damaged(damage)),
+    };
+    if about.len() != loader.length() {
+        return Err(Unread::Damaged(Damage::Length));
+    }
+    loader.reserve();
+    let mut block: Vec<u8> = Vec::new();
+    block.resize(BLOCK, 0u8);
+    loop {
+        let wanted = loader.wants();
+        if wanted == 0 {
+            break;
+        }
+        let Some(part) = block.get_mut(..wanted) else {
+            break;
+        };
+        if file.read_exact(part).is_err() {
+            return Err(Unread::NoFile);
+        }
+        if let Err(damage) = loader.feed(part) {
+            return Err(Unread::Damaged(damage));
+        }
+    }
+    match loader.finish() {
+        Ok(model) => Ok(model),
+        Err(damage) => Err(Unread::Damaged(damage)),
+    }
+}

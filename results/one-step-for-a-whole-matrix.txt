@@ -1,0 +1,34 @@
+== The first design, a program from before this library: 8-bit weights with one step for a whole matrix, against PyTorch.
+== 2-vCPU cloud box (Broadwell), 2026-12-24. FAIL means a cosine below that program's pass mark. Of the 9 texts whose pieces are the same, the cosines go from 0.922761 to 0.980780.
+source: huggingface.co/sentence-transformers/all-MiniLM-L6-v2 revision 1110a243fdf4706b3f48f1d95db1a4f5529b4d41 licence apache-2.0
+  model.safetensors: 90868376 bytes, sha256 53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db
+  vocab.txt: 231508 bytes, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+  config.json: 612 bytes, sha256 953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41
+  shape: hidden 384, heads 12, inner 1536, layers 6, vocabulary 30522, positions 512, act gelu
+  written as f32: 90261568 bytes
+  written as i8: 23249876 bytes
+== i8 weights
+ok   plain                                                pieces same (10), cosine 0.980780, largest difference 0.029; took 10 pieces: split 11 us, pass 8096 us; PyTorch on one thread 11968 us
+FAIL plain                                                pieces same (12), cosine 0.969772, largest difference 0.036; took 12 pieces: split 29 us, pass 8919 us; PyTorch on one thread 12703 us
+FAIL accents, numbers, signs                              pieces same (24), cosine 0.977530, largest difference 0.039; took 24 pieces: split 33 us, pass 17316 us; PyTorch on one thread 16190 us
+FAIL long words                                           pieces same (13), cosine 0.941030, largest difference 0.053; took 13 pieces: split 33 us, pass 8665 us; PyTorch on one thread 12655 us
+FAIL CJK                                                  pieces same (11), cosine 0.960594, largest difference 0.045; took 11 pieces: split 19 us, pass 8034 us; PyTorch on one thread 11645 us
+FAIL punctuation outside ASCII                            pieces same (11), cosine 0.970681, largest difference 0.039; took 11 pieces: split 19 us, pass 7529 us; PyTorch on one thread 11872 us
+FAIL paths and names                                      pieces same (22), cosine 0.951385, largest difference 0.051; took 22 pieces: split 32 us, pass 16392 us; PyTorch on one thread 16318 us
+FAIL white space only                                     pieces same (2), cosine 0.922761, largest difference 0.065; took 2 pieces: split 1 us, pass 2264 us; PyTorch on one thread 9612 us
+ok   KNOWN DIFFERENCE: a symbol that is no punctuation    pieces DIFFER (10), cosine 0.919083, largest difference 0.074; took 10 pieces: split 16 us, pass 6713 us; PyTorch on one thread 11411 us
+     reference: ['[CLS]', 'the', 'price', 'is', '5', '##€', 'or', '$', '5', '[SEP]']
+     Rattle:    ['[CLS]', 'the', 'price', 'is', '5', '€', 'or', '$', '5', '[SEP]']
+ok   KNOWN DIFFERENCE: accents outside Latin-1 and Extended-A pieces DIFFER (14), cosine 0.447727, largest difference 0.15; took 6 pieces: split 26 us, pass 4276 us; PyTorch on one thread 13543 us
+     reference: ['[CLS]', 'tie', '##ng', 'viet', 'va', 'ε', '##λ', '##λ', '##η', '##ν', '##ι', '##κ', '##α', '[SEP]']
+     Rattle:    ['[CLS]', '[UNK]', '[UNK]', 'va', '[UNK]', '[SEP]']
+FAIL a passage                                            pieces same (170), cosine 0.963680, largest difference 0.043; took 170 pieces: split 135 us, pass 121901 us; PyTorch on one thread 74217 us
+   VmHWM:	   51312 kB
+   VmRSS:	   51312 kB
+8 failed
+== 8-bit weights in PyTorch itself: cosine with the f32 vectors over the 9 texts that split alike
+  matrices matrix word table matrix lowest 0.92312, mean 0.95986
+  matrices matrix word table f32    lowest 0.92389, mean 0.96038
+  matrices row    word table row    lowest 0.99641, mean 0.99925
+  matrices row    word table f32    lowest 0.99649, mean 0.99928
+  matrices f32    word table row    lowest 0.99993, mean 0.99998

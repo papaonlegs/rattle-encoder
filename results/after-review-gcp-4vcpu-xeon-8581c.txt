@@ -1,0 +1,182 @@
+== After the fixes of a review, 2026-12-25: Google Cloud, 4 vCPU (Xeon Platinum 8581C, which has AVX-512), idle.
+== 148 checks passed. Then tools/real-check.sh:
+model name	: INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz
+4
+== TaylorAI/bge-micro-v2 revision 3edf6d7de0faa426b09780416fe61009f26ae589 licence mit
+   model.safetensors: 34785664 bytes, sha256 792472b64c3ca1c725e55f6a9d2a58143d4ce6b3ffde05bf55bc8427cb3733c8
+   vocab.txt: 231508 bytes, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+   tokenizer.json: 711661 bytes, sha256 cb374d6bc042c22455946f4e09a89d29882a199fdaf8fb25be00dc8b8857a448
+   config.json: 745 bytes, sha256 86d7047bf568a9263c7020fb4950741b19b1df3de3539385d83d9e3df1e56c5b
+   pooling says: mean True, first row False; modules ['Transformer', 'Pooling']
+   the file holds 55 tensors of F16
+   PyTorch loads it as torch.float32; the reference runs it in 32-bit floats
+   hidden 384, heads 12, inner 1536, layers 3, vocabulary 30522, positions 512, gelu
+   43 made-up texts of 2 to 128 pieces
+-- 32-bit: converted in 0.26 s: 3 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 68964928 bytes
+most memory in use, VmHWM:	  222208 kB, for a file of 34785664 bytes
+   read and checked in 75865 us; a pass of 6 pieces in 3630 us; 3 layers, 32-bit, Mean, check 18405d1a
+      VmHWM:	   68876 kB
+      VmRSS:	   68876 kB
+   against PyTorch: lowest cosine 1.000000 (text 22, 15 pieces), mean 1.000000, largest difference of a number 2.3e-07
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999773, mean 0.999930
+   ok   every text at 0.999999 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0023 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 38
+   10 pieces: 3320 us; PyTorch on one thread 3775 us
+   50 pieces: 14319 us; PyTorch on one thread 7471 us
+   128 pieces: 35552 us; PyTorch on one thread 14215 us
+      VmHWM:	   73052 kB
+      VmRSS:	   73052 kB
+-- 8-bit: converted in 0.17 s: 3 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 18041920 bytes
+most memory in use, VmHWM:	  122768 kB, for a file of 34785664 bytes
+   read and checked in 11406 us; a pass of 6 pieces in 1804 us; 3 layers, 8-bit, Mean, check 29aa4591
+      VmHWM:	   19268 kB
+      VmRSS:	   19268 kB
+   against PyTorch: lowest cosine 0.999678 (text 27, 13 pieces), mean 0.999805, largest difference of a number 0.0086
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999481, mean 0.999735
+   ok   every text at 0.99 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0079 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 33
+   10 pieces: 2225 us; PyTorch on one thread 3775 us
+   50 pieces: 11590 us; PyTorch on one thread 7471 us
+   128 pieces: 30324 us; PyTorch on one thread 14215 us
+      VmHWM:	   23452 kB
+      VmRSS:	   23452 kB
+== sentence-transformers/all-MiniLM-L6-v2 revision 1110a243fdf4706b3f48f1d95db1a4f5529b4d41 licence apache-2.0
+   model.safetensors: 90868376 bytes, sha256 53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db
+   vocab.txt: 231508 bytes, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+   tokenizer.json: 466247 bytes, sha256 be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037
+   config.json: 612 bytes, sha256 953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41
+   pooling says: mean True, first row False; modules ['Transformer', 'Pooling', 'Normalize']
+   the file holds 104 tensors of F32, I64
+   PyTorch loads it as torch.float32; the reference runs it in 32-bit floats
+   hidden 384, heads 12, inner 1536, layers 6, vocabulary 30522, positions 512, gelu
+   43 made-up texts of 2 to 128 pieces
+-- 32-bit: converted in 0.29 s: 6 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 90258496 bytes
+most memory in use, VmHWM:	  317124 kB, for a file of 90868376 bytes
+   read and checked in 88305 us; a pass of 6 pieces in 6197 us; 6 layers, 32-bit, Mean, check d8d601be
+      VmHWM:	   89680 kB
+      VmRSS:	   89680 kB
+   against PyTorch: lowest cosine 1.000000 (text 41, 3 pieces), mean 1.000000, largest difference of a number 4.6e-07
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999850, mean 0.999967
+   ok   every text at 0.999999 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0030 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 40
+   10 pieces: 6035 us; PyTorch on one thread 7430 us
+   50 pieces: 28151 us; PyTorch on one thread 13846 us
+   128 pieces: 67564 us; PyTorch on one thread 27906 us
+      VmHWM:	   94144 kB
+      VmRSS:	   94144 kB
+-- 8-bit: converted in 0.22 s: 6 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 23451712 bytes
+most memory in use, VmHWM:	  183724 kB, for a file of 90868376 bytes
+   read and checked in 14541 us; a pass of 6 pieces in 3455 us; 6 layers, 8-bit, Mean, check 2b09ba09
+      VmHWM:	   24544 kB
+      VmRSS:	   24544 kB
+   against PyTorch: lowest cosine 0.996307 (text 39, 2 pieces), mean 0.999331, largest difference of a number 0.023
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.996009, mean 0.999289
+   ok   every text at 0.99 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0099 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 30
+   10 pieces: 4546 us; PyTorch on one thread 7430 us
+   50 pieces: 23786 us; PyTorch on one thread 13846 us
+   128 pieces: 60592 us; PyTorch on one thread 27906 us
+      VmHWM:	   28740 kB
+      VmRSS:	   28740 kB
+kept bge-micro-v2.8: 18041920 bytes, sha256 a37af199bf011449e8239f92ce567d0ec931ed086615c295ee438a4de400a8dc
+kept bge-micro-v2.32: 68964928 bytes, sha256 e4902b11cf2687fb9c21ea5a2cd2fa065f91d6081e6ca74f70dbe0c97abf382b
+kept bge-micro-v2.vocab.txt: 30522 lines, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+0 failed
+exit 0
+
+== The library before and after the fixes, on the same published files and texts
+bge-micro-v2 32-bit: the same file and the same vectors of 43 texts, before and after
+bge-micro-v2 8-bit: the same file and the same vectors of 43 texts, before and after
+all-MiniLM-L6-v2 32-bit: the same file and the same vectors of 43 texts, before and after
+all-MiniLM-L6-v2 8-bit: the same file and the same vectors of 43 texts, before and after
+
+== speed before and after, best of each
+-- before (0f7bbd1)
+16 x 384 -> 384: one product at a time 3118 us; linear 32-bit 88 us, 26790 million multiply-adds a second; 8-bit 100 us, 23556 million
+one question against 20,000 stored rows of 384: scores 388 us, cosines 707 us (best of 9, check 1427175)
+10 pieces, 3 layers, 8-bit: best 2194 us, check 6021692a
+128 pieces, 3 layers, 8-bit: best 30000 us, check e61f5bf9
+10 pieces, 3 layers, 32-bit: best 2726 us, check d0fc63c2
+128 pieces, 3 layers, 32-bit: best 33725 us, check 6eecac1c
+10 pieces, 6 layers, 8-bit: best 4396 us, check 369f39de
+60 pieces, 6 layers, 8-bit: best 27726 us, check 95c04d2e
+200 pieces, 6 layers, 8-bit: best 96928 us, check a4eb794f
+10 pieces, 6 layers, 32-bit: best 5541 us, check 952bc5a7
+60 pieces, 6 layers, 32-bit: best 33466 us, check dd5d959b
+200 pieces, 6 layers, 32-bit: best 110471 us, check 48a20ad2
+10 pieces, 12 layers, 8-bit: best 8811 us, check bd476633
+60 pieces, 12 layers, 8-bit: best 57645 us, check 7fc50a9f
+200 pieces, 12 layers, 8-bit: best 199640 us, check 42c427e0
+read and checked in 12760 us; a pass of 6 pieces in 1761 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 86285 us; a pass of 6 pieces in 3307 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 13078 us; a pass of 6 pieces in 1741 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 81486 us; a pass of 6 pieces in 3107 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 13728 us; a pass of 6 pieces in 1819 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 87749 us; a pass of 6 pieces in 3324 us; 3 layers, 32-bit, Mean, check 6de4886a
+-- after (61a12d1)
+16 x 384 -> 384: one product at a time 3062 us; linear 32-bit 87 us, 27064 million multiply-adds a second; 8-bit 99 us, 23598 million
+one question against 20,000 stored rows of 384: scores 373 us, cosines 711 us (best of 9, check 1427175)
+10 pieces, 3 layers, 8-bit: best 2221 us, check 6021692a
+128 pieces, 3 layers, 8-bit: best 29993 us, check e61f5bf9
+10 pieces, 3 layers, 32-bit: best 2824 us, check d0fc63c2
+128 pieces, 3 layers, 32-bit: best 33113 us, check 6eecac1c
+10 pieces, 6 layers, 8-bit: best 4438 us, check 369f39de
+60 pieces, 6 layers, 8-bit: best 28587 us, check 95c04d2e
+200 pieces, 6 layers, 8-bit: best 102460 us, check a4eb794f
+10 pieces, 6 layers, 32-bit: best 5815 us, check 952bc5a7
+60 pieces, 6 layers, 32-bit: best 33335 us, check dd5d959b
+200 pieces, 6 layers, 32-bit: best 113505 us, check 48a20ad2
+10 pieces, 12 layers, 8-bit: best 9006 us, check bd476633
+60 pieces, 12 layers, 8-bit: best 56887 us, check 7fc50a9f
+200 pieces, 12 layers, 8-bit: best 201559 us, check 42c427e0
+read and checked in 13455 us; a pass of 6 pieces in 1849 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 74826 us; a pass of 6 pieces in 3133 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 12950 us; a pass of 6 pieces in 1762 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 67206 us; a pass of 6 pieces in 3169 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 13298 us; a pass of 6 pieces in 1831 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 71681 us; a pass of 6 pieces in 3282 us; 3 layers, 32-bit, Mean, check 6de4886a
+-- before (0f7bbd1)
+16 x 384 -> 384: one product at a time 3151 us; linear 32-bit 94 us, 25045 million multiply-adds a second; 8-bit 101 us, 23191 million
+one question against 20,000 stored rows of 384: scores 388 us, cosines 731 us (best of 9, check 1427175)
+10 pieces, 3 layers, 8-bit: best 2231 us, check 6021692a
+128 pieces, 3 layers, 8-bit: best 29891 us, check e61f5bf9
+10 pieces, 3 layers, 32-bit: best 2789 us, check d0fc63c2
+128 pieces, 3 layers, 32-bit: best 32890 us, check 6eecac1c
+10 pieces, 6 layers, 8-bit: best 4510 us, check 369f39de
+60 pieces, 6 layers, 8-bit: best 29209 us, check 95c04d2e
+200 pieces, 6 layers, 8-bit: best 98454 us, check a4eb794f
+10 pieces, 6 layers, 32-bit: best 5582 us, check 952bc5a7
+60 pieces, 6 layers, 32-bit: best 33502 us, check dd5d959b
+200 pieces, 6 layers, 32-bit: best 110398 us, check 48a20ad2
+10 pieces, 12 layers, 8-bit: best 8849 us, check bd476633
+60 pieces, 12 layers, 8-bit: best 56349 us, check 7fc50a9f
+200 pieces, 12 layers, 8-bit: best 195197 us, check 42c427e0
+read and checked in 13200 us; a pass of 6 pieces in 1858 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 83443 us; a pass of 6 pieces in 3146 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 13700 us; a pass of 6 pieces in 1859 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 82491 us; a pass of 6 pieces in 3116 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 13164 us; a pass of 6 pieces in 1764 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 81597 us; a pass of 6 pieces in 3089 us; 3 layers, 32-bit, Mean, check 6de4886a
+-- after (61a12d1)
+16 x 384 -> 384: one product at a time 3077 us; linear 32-bit 87 us, 27062 million multiply-adds a second; 8-bit 99 us, 23629 million
+one question against 20,000 stored rows of 384: scores 378 us, cosines 724 us (best of 9, check 1427175)
+10 pieces, 3 layers, 8-bit: best 2223 us, check 6021692a
+128 pieces, 3 layers, 8-bit: best 30052 us, check e61f5bf9
+10 pieces, 3 layers, 32-bit: best 2776 us, check d0fc63c2
+128 pieces, 3 layers, 32-bit: best 33147 us, check 6eecac1c
+10 pieces, 6 layers, 8-bit: best 4498 us, check 369f39de
+60 pieces, 6 layers, 8-bit: best 28501 us, check 95c04d2e
+200 pieces, 6 layers, 8-bit: best 98222 us, check a4eb794f
+10 pieces, 6 layers, 32-bit: best 5675 us, check 952bc5a7
+60 pieces, 6 layers, 32-bit: best 34202 us, check dd5d959b
+200 pieces, 6 layers, 32-bit: best 117658 us, check 48a20ad2
+10 pieces, 12 layers, 8-bit: best 9436 us, check bd476633
+60 pieces, 12 layers, 8-bit: best 58357 us, check 7fc50a9f
+200 pieces, 12 layers, 8-bit: best 199820 us, check 42c427e0
+read and checked in 13028 us; a pass of 6 pieces in 1793 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 68377 us; a pass of 6 pieces in 3088 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 12963 us; a pass of 6 pieces in 1777 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 65333 us; a pass of 6 pieces in 3105 us; 3 layers, 32-bit, Mean, check 6de4886a
+read and checked in 12955 us; a pass of 6 pieces in 1795 us; 3 layers, 8-bit, Mean, check 07141dae
+read and checked in 68313 us; a pass of 6 pieces in 3015 us; 3 layers, 32-bit, Mean, check 6de4886a
+the sum of 18041920 bytes in 1082 us (best of 7, a2f9b491c48539e6)

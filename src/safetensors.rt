@@ -1,0 +1,631 @@
+//! Reads the published format, safetensors, and makes a model of it.
+//!
+//! A safetensors file is 8 bytes with the length of a head, the head in JSON,
+//! and then the numbers. The head gives each tensor's name, kind, shape and
+//! place. Only what a BERT-class encoder needs is read here: tensors of
+//! floats of 32 or 16 bits with one or two sizes.
+
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+use std::string::String;
+use std::vec::Vec;
+
+use crate::kernels::{at, load, within};
+use crate::model::{Damage, Model, Pooling, Shape};
+
+/// Why a file gave no model.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unfit {
+    /// Not a safetensors file: too short, or a head that can't be read. Among
+    /// those is one with two tensors of the same name, or with a tensor's name
+    /// that has a backslash in it (a JSON escape).
+    NotSafetensors,
+    /// A tensor lies outside the file, its length isn't what its shape needs, or
+    /// two tensors share bytes.
+    Place,
+    /// A tensor that the model needs isn't there.
+    Missing,
+    /// A tensor that the model needs holds no floats of 32 or 16 bits, or has another shape.
+    Kind,
+    /// A float that is infinite or not a number, or the sum of a position and
+    /// the token type is.
+    Number,
+    /// The sizes are ones that this encoder doesn't take: among them more than
+    /// 64 layers, weights of more than `MAX_BYTES`, or a layer whose name has no
+    /// number.
+    Model(Damage),
+}
+
+/// One tensor of the head.
+#[derive(Drop, Clone, Debug)]
+pub struct Tensor {
+    pub name: String,
+    /// Whether it holds floats of 32 bits or of 16.
+    pub floats: bool,
+    /// Whether they are of 16 bits.
+    pub half: bool,
+    /// How many sizes it has, and the first two of them.
+    pub sizes: usize,
+    pub shape: [usize; 2],
+    /// Where its bytes are in the file.
+    pub from: usize,
+    pub to: usize,
+}
+
+/// The tensors of a safetensors file.
+#[derive(Drop)]
+pub struct Tensors<'a> {
+    bytes: &'a [u8],
+    pub list: Vec<Tensor>,
+}
+
+/// A place in the head.
+#[derive(Drop)]
+struct Head<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Head<'a> {
+    #[total]
+    fn peek(&self) -> u8 {
+        match self.bytes.get(self.at) {
+            Some(byte) => *byte,
+            None => 0,
+        }
+    }
+
+    #[total]
+    fn space(&mut self) {
+        for _ in 0..self.bytes.len() {
+            let byte = self.peek();
+            if byte != 0x20 && byte != 0x0A && byte != 0x0D && byte != 0x09 {
+                break;
+            }
+            self.at = self.at.saturating_add(1);
+        }
+    }
+
+    /// Steps over `byte`, after any white space, if it is there.
+    #[total]
+    fn eat(&mut self, byte: u8) -> bool {
+        self.space();
+        if self.at < self.bytes.len() && self.peek() == byte {
+            self.at = self.at.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// A JSON string. An escaped character is kept as it is written, with its
+    /// backslash. `Tensors::read` refuses a tensor's name that has one, as the
+    /// same name can be written in many ways with them.
+    #[total]
+    fn text(&mut self) -> Option<String> {
+        if !self.eat(0x22) {
+            return None;
+        }
+        let from = self.at;
+        for _ in 0..self.bytes.len() {
+            let byte = match self.bytes.get(self.at) {
+                Some(byte) => *byte,
+                None => return None,
+            };
+            if byte == 0x22 {
+                let found = match self.bytes.get(from..self.at) {
+                    Some(inside) => inside,
+                    None => return None,
+                };
+                self.at = self.at.saturating_add(1);
+                return match std::str::from_utf8(found) {
+                    Ok(text) => Some(String::from(text)),
+                    Err(_) => None,
+                };
+            }
+            self.at = self.at.saturating_add(if byte == 0x5C { 2 } else { 1 });
+        }
+        None
+    }
+
+    /// A whole number that isn't negative.
+    #[total]
+    fn number(&mut self) -> Option<usize> {
+        self.space();
+        let mut value: usize = 0;
+        let mut digits: usize = 0;
+        for _ in 0..20 {
+            let byte = self.peek();
+            if byte < 0x30 || byte > 0x39 {
+                break;
+            }
+            value = value.checked_mul(10)?.checked_add((byte as usize).wrapping_sub(0x30))?;
+            digits = digits.saturating_add(1);
+            self.at = self.at.saturating_add(1);
+        }
+        if digits == 0 { None } else { Some(value) }
+    }
+
+    /// `[1, 2, 3]`: how many numbers, and the first two.
+    #[total]
+    fn numbers(&mut self) -> Option<(usize, [usize; 2])> {
+        if !self.eat(0x5B) {
+            return None;
+        }
+        let mut count: usize = 0;
+        let mut first = [0usize; 2];
+        if self.eat(0x5D) {
+            return Some((0, first));
+        }
+        for _ in 0..16 {
+            let value = self.number()?;
+            if let Some(slot) = first.get_mut(count) {
+                *slot = value;
+            }
+            count = count.saturating_add(1);
+            if self.eat(0x5D) {
+                return Some((count, first));
+            }
+            if !self.eat(0x2C) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Steps over any value: a string, or everything up to the bracket that
+    /// closes it, or up to the next comma or closing bracket.
+    #[total]
+    fn skip(&mut self) -> bool {
+        self.space();
+        if self.peek() == 0x22 {
+            return self.text().is_some();
+        }
+        let mut depth: usize = 0;
+        for _ in 0..self.bytes.len() {
+            let byte = match self.bytes.get(self.at) {
+                Some(byte) => *byte,
+                None => return false,
+            };
+            if byte == 0x22 {
+                if self.text().is_none() {
+                    return false;
+                }
+                continue;
+            }
+            if byte == 0x7B || byte == 0x5B {
+                depth = depth.saturating_add(1);
+            } else if byte == 0x7D || byte == 0x5D {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    self.at = self.at.saturating_add(1);
+                    return true;
+                }
+            } else if byte == 0x2C && depth == 0 {
+                return true;
+            }
+            self.at = self.at.saturating_add(1);
+        }
+        false
+    }
+
+    /// `{"dtype": .., "shape": [..], "data_offsets": [.., ..]}`.
+    #[total]
+    fn tensor(&mut self, name: String) -> Option<Tensor> {
+        if !self.eat(0x7B) {
+            return None;
+        }
+        let mut found = Tensor { name, floats: false, half: false, sizes: 0, shape: [0, 0], from: 0, to: 0 };
+        let (mut kind, mut shape, mut place) = (false, false, false);
+        for _ in 0..16 {
+            let key = self.text()?;
+            if !self.eat(0x3A) {
+                return None;
+            }
+            if key.as_str() == "dtype" {
+                let said = self.text()?;
+                found.half = said.as_str() == "F16";
+                found.floats = found.half || said.as_str() == "F32";
+                kind = true;
+            } else if key.as_str() == "shape" {
+                let (sizes, first) = self.numbers()?;
+                found.sizes = sizes;
+                found.shape = first;
+                shape = true;
+            } else if key.as_str() == "data_offsets" {
+                let (count, both) = self.numbers()?;
+                if count != 2 {
+                    return None;
+                }
+                let [from, to] = both;
+                found.from = from;
+                found.to = to;
+                place = true;
+            } else if !self.skip() {
+                return None;
+            }
+            if self.eat(0x7D) {
+                return if kind && shape && place { Some(found) } else { None };
+            }
+            if !self.eat(0x2C) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl<'a> Tensors<'a> {
+    /// Reads the head of a safetensors file, and looks that every tensor lies
+    /// inside the file, that no two share a byte, and that each of floats is as
+    /// long as its shape says. So the tensors together are no longer than the
+    /// file. No two may have the same name.
+    #[total]
+    pub fn read(bytes: &'a [u8]) -> Result<Tensors<'a>, Unfit> {
+        let length = match bytes.first_chunk::<8>() {
+            Some(eight) => u64::from_le_bytes(*eight),
+            None => return Err(Unfit::NotSafetensors),
+        };
+        let Ok(length) = usize::try_from(length) else {
+            return Err(Unfit::NotSafetensors);
+        };
+        let data = match bytes.get(8..) {
+            Some(rest) => match rest.split_at_checked(length) {
+                Some((head, data)) => (head, data),
+                None => return Err(Unfit::NotSafetensors),
+            },
+            None => return Err(Unfit::NotSafetensors),
+        };
+        let (head, data) = data;
+        let mut head = Head { bytes: head, at: 0 };
+        let mut list: Vec<Tensor> = Vec::new();
+        if !head.eat(0x7B) {
+            return Err(Unfit::NotSafetensors);
+        }
+        if !head.eat(0x7D) {
+            let mut closed = false;
+            for _ in 0..head.bytes.len() {
+                let Some(name) = head.text() else {
+                    return Err(Unfit::NotSafetensors);
+                };
+                if name.as_str().contains("\\") {
+                    return Err(Unfit::NotSafetensors);
+                }
+                if !head.eat(0x3A) {
+                    return Err(Unfit::NotSafetensors);
+                }
+                if name.as_str() == "__metadata__" {
+                    if !head.skip() {
+                        return Err(Unfit::NotSafetensors);
+                    }
+                } else {
+                    match head.tensor(name) {
+                        Some(tensor) => list.push(tensor),
+                        None => return Err(Unfit::NotSafetensors),
+                    }
+                }
+                if head.eat(0x7D) {
+                    closed = true;
+                    break;
+                }
+                if !head.eat(0x2C) {
+                    return Err(Unfit::NotSafetensors);
+                }
+            }
+            if !closed {
+                return Err(Unfit::NotSafetensors);
+            }
+        }
+        head.space();
+        if head.at < head.bytes.len() {
+            return Err(Unfit::NotSafetensors);
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for tensor in list.iter() {
+            names.push(tensor.name.as_str());
+        }
+        names.sort_unstable();
+        let mut before: Option<&str> = None;
+        for name in names.iter() {
+            if before == Some(*name) {
+                return Err(Unfit::NotSafetensors);
+            }
+            before = Some(*name);
+        }
+        for tensor in list.iter() {
+            if tensor.from > tensor.to || tensor.to > data.len() {
+                return Err(Unfit::Place);
+            }
+            if tensor.floats && tensor.sizes <= 2 {
+                let [rows, columns] = tensor.shape;
+                let cells = match tensor.sizes {
+                    0 => 1,
+                    1 => rows,
+                    _ => rows.saturating_mul(columns),
+                };
+                let each = if tensor.half { 2 } else { 4 };
+                if cells.saturating_mul(each) != tensor.to.saturating_sub(tensor.from) {
+                    return Err(Unfit::Place);
+                }
+            }
+        }
+        let mut places: Vec<(usize, usize)> = Vec::new();
+        for tensor in list.iter() {
+            if tensor.from < tensor.to {
+                places.push((tensor.from, tensor.to));
+            }
+        }
+        places.sort_unstable();
+        let mut end: usize = 0;
+        for place in places.iter() {
+            let (from, to) = *place;
+            if from < end {
+                return Err(Unfit::Place);
+            }
+            end = to;
+        }
+        Ok(Tensors { bytes: data, list })
+    }
+
+    #[total]
+    pub fn find(&self, name: &str) -> Option<&Tensor> {
+        for tensor in self.list.iter() {
+            if tensor.name.as_str() == name {
+                return Some(tensor);
+            }
+        }
+        None
+    }
+
+    /// The floats of the tensor `name`, which has to have `rows` rows of
+    /// `columns` (or `rows` numbers, with `columns` 0).
+    #[total]
+    pub fn floats(&self, name: &str, rows: usize, columns: usize) -> Result<Vec<f32>, Unfit> {
+        let Some(tensor) = self.find(name) else {
+            return Err(Unfit::Missing);
+        };
+        let fits = if columns == 0 { tensor.sizes == 1 && tensor.shape[0] == rows } else { tensor.sizes == 2 && tensor.shape == [rows, columns] };
+        if !tensor.floats || !fits {
+            return Err(Unfit::Kind);
+        }
+        let Some(bytes) = self.bytes.get(tensor.from..tensor.to) else {
+            return Err(Unfit::Place);
+        };
+        let mut out: Vec<f32> = Vec::with_capacity(bytes.len() / 4);
+        let mut rest = bytes;
+        if tensor.half {
+            for _ in 0..bytes.len() / 2 {
+                let Some((two, after)) = rest.split_first_chunk::<2>() else {
+                    break;
+                };
+                match half(u16::from_le_bytes(*two)) {
+                    Some(float) => out.push(float),
+                    None => return Err(Unfit::Number),
+                }
+                rest = after;
+            }
+            return Ok(out);
+        }
+        for _ in 0..bytes.len() / 4 {
+            let Some((four, after)) = rest.split_first_chunk::<4>() else {
+                break;
+            };
+            let bits = u32::from_le_bytes(*four);
+            if bits & 0x7F80_0000 == 0x7F80_0000 {
+                return Err(Unfit::Number);
+            }
+            out.push(f32::from_bits(bits));
+            rest = after;
+        }
+        Ok(out)
+    }
+}
+
+/// The 32-bit float with the value of a 16-bit one, or nothing for an infinite
+/// one and for one that is no number. Every 16-bit float is a 32-bit one exactly.
+#[total]
+pub fn half(bits: u16) -> Option<f32> {
+    let bits = u32::from(bits);
+    let sign = (bits & 0x8000) << 16;
+    let exponent = (bits >> 10) & 0x1F;
+    let fraction = bits & 0x3FF;
+    if exponent == 0x1F {
+        return None;
+    }
+    if exponent == 0 {
+        // Zero, or a number below 2^-14: `fraction` steps of 2^-24.
+        return Some(f32::from_bits(sign | (fraction as f32 * (1.0f32 / 16777216.0f32)).to_bits()));
+    }
+    Some(f32::from_bits(sign | (exponent.wrapping_add(112) << 23) | (fraction << 13)))
+}
+
+/// `front`, then `layer` in digits and a full stop if there is one, then `rest`.
+#[total]
+fn name(front: &str, layer: Option<usize>, rest: &str) -> String {
+    let mut out = String::from(front);
+    if let Some(layer) = layer {
+        out.push_str("encoder.layer.");
+        let layer = layer.min(99);
+        if layer >= 10 {
+            out.push(char::from_digit(u32::try_from(layer / 10).unwrap_or(0), 10).unwrap_or('0'));
+        }
+        out.push(char::from_digit(u32::try_from(layer % 10).unwrap_or(0), 10).unwrap_or('0'));
+        out.push('.');
+    }
+    out.push_str(rest);
+    out
+}
+
+/// How many layers the tensors' names speak of: one more than the highest
+/// number of a layer. So a layer that lacks a tensor, or that isn't there while
+/// a later one is, is found missing and not taken for the end.
+#[total]
+fn layers_of(tensors: &Tensors) -> Result<usize, Unfit> {
+    let mut layers: usize = 0;
+    for tensor in tensors.list.iter() {
+        let name = tensor.name.as_str();
+        let name = match name.strip_prefix("bert.") {
+            Some(rest) => rest,
+            None => name,
+        };
+        let Some(rest) = name.strip_prefix("encoder.layer.") else {
+            continue;
+        };
+        let mut number: Option<usize> = None;
+        for byte in rest.as_bytes().iter() {
+            if *byte < 0x30 || *byte > 0x39 {
+                break;
+            }
+            number = Some(number.unwrap_or(0).saturating_mul(10).saturating_add((*byte as usize).wrapping_sub(0x30)));
+        }
+        match number {
+            Some(number) => layers = layers.max(number.saturating_add(1)),
+            None => return Err(Unfit::Model(Damage::Shape)),
+        }
+    }
+    Ok(layers)
+}
+
+/// The two lists of a model, as they grow.
+#[derive(Drop)]
+struct Made {
+    floats: Vec<f32>,
+    small: Vec<i8>,
+    is_small: bool,
+}
+
+impl Made {
+    /// Adds rows of `width` floats as 8-bit numbers, and the step of each row
+    /// to the floats: a row's largest number becomes 127 or -127.
+    #[total]
+    fn rows_small(&mut self, rows: &[f32], width: usize) {
+        let count = rows.len().checked_div(width).unwrap_or(0);
+        let blocks = width.saturating_add(7) / 8;
+        for row in 0..count {
+            let from = row.wrapping_mul(width);
+            let Some(one) = rows.get(from..from.wrapping_add(width)) else {
+                break;
+            };
+            let mut top = f32x8::splat(1e-30f32);
+            for block in 0..blocks {
+                top = top.simd_max(load(one, block.wrapping_mul(8)).abs());
+            }
+            let mut most = 1e-30f32;
+            let lanes = top.to_array();
+            for lane in lanes.iter() {
+                if *lane > most {
+                    most = *lane;
+                }
+            }
+            let step = f32x8::splat(most) / f32x8::splat(127.0f32);
+            let by = f32x8::splat(127.0f32) / f32x8::splat(most);
+            let before = self.small.len();
+            for block in 0..blocks {
+                let whole = (load(one, block.wrapping_mul(8)) * by).round().cast::<i32>().cast::<i8>();
+                self.small.extend_from_slice(&whole.to_array());
+            }
+            self.small.truncate(before.saturating_add(width));
+            self.floats.push(at(&step.to_array(), 0));
+        }
+    }
+
+    /// Adds a matrix and its bias. `weights` has a row of `n_in` for each
+    /// output, as the models are published. As floats it is turned on its
+    /// side: a row of `n_out` for each input, which is what the kernel reads.
+    #[total]
+    fn matrix(&mut self, weights: &[f32], bias: &[f32], n_in: usize, n_out: usize) {
+        if self.is_small {
+            self.rows_small(weights, n_in);
+        } else {
+            for i in 0..n_in {
+                for o in 0..n_out {
+                    self.floats.push(at(weights, o.wrapping_mul(n_in).wrapping_add(i)));
+                }
+            }
+        }
+        self.floats.extend_from_slice(bias);
+    }
+}
+
+/// Makes a model of a published BERT-class encoder. `heads` and `pooling`
+/// aren't in the weights' file: they come from the model's description
+/// (`config.json`, `1_Pooling/config.json`). With `small`, the matrices and
+/// the word table become 8-bit numbers with a step for each row.
+///
+/// The first row of the token types is added to every position, as an
+/// encoder of single texts never uses the second.
+///
+/// The description isn't read, so nothing here notices a model that differs
+/// from what `encode` does: GELU with erf, 1e-12 in the layer norms, absolute
+/// positions. A file whose last layers are gone altogether can't be told from a
+/// smaller model either.
+#[total]
+pub fn convert(tensors: &Tensors, heads: usize, pooling: Pooling, small: bool) -> Result<Model, Unfit> {
+    let front = if tensors.find("bert.embeddings.word_embeddings.weight").is_some() { "bert." } else { "" };
+    let (vocabulary, hidden) = match tensors.find(name(front, None, "embeddings.word_embeddings.weight").as_str()) {
+        Some(words) => (words.shape[0], words.shape[1]),
+        None => return Err(Unfit::Missing),
+    };
+    let positions = match tensors.find(name(front, None, "embeddings.position_embeddings.weight").as_str()) {
+        Some(places) => places.shape[0],
+        None => return Err(Unfit::Missing),
+    };
+    let inner = match tensors.find(name(front, Some(0), "intermediate.dense.weight").as_str()) {
+        Some(up) => up.shape[0],
+        None => return Err(Unfit::Missing),
+    };
+    let layers = layers_of(tensors)?;
+    let shape = Shape { hidden, heads, inner, layers, vocabulary, positions, small, pooling };
+    if !shape.fits() {
+        return Err(Unfit::Model(Damage::Shape));
+    }
+    let mut made = Made { floats: Vec::new(), small: Vec::new(), is_small: small };
+    let words = tensors.floats(name(front, None, "embeddings.word_embeddings.weight").as_str(), vocabulary, hidden)?;
+    if small {
+        made.rows_small(words.as_slice(), hidden);
+    } else {
+        made.floats.extend_from_slice(words.as_slice());
+    }
+    drop(words);
+    let places = tensors.floats(name(front, None, "embeddings.position_embeddings.weight").as_str(), positions, hidden)?;
+    let kinds = tensors.floats(name(front, None, "embeddings.token_type_embeddings.weight").as_str(), 2, hidden)?;
+    for place in 0..positions {
+        for block in 0..hidden / 8 {
+            let column = block.wrapping_mul(8);
+            let sum = load(places.as_slice(), place.wrapping_mul(hidden).wrapping_add(column)) + load(kinds.as_slice(), column);
+            let sum = sum.to_array();
+            if !within(&sum, f32::MAX) {
+                return Err(Unfit::Number);
+            }
+            made.floats.extend_from_slice(&sum);
+        }
+    }
+    made.floats.extend_from_slice(tensors.floats(name(front, None, "embeddings.LayerNorm.weight").as_str(), hidden, 0)?.as_slice());
+    made.floats.extend_from_slice(tensors.floats(name(front, None, "embeddings.LayerNorm.bias").as_str(), hidden, 0)?.as_slice());
+    for layer in 0..layers {
+        let at_layer = Some(layer);
+        for part in ["attention.self.query", "attention.self.key", "attention.self.value", "attention.output.dense"].iter() {
+            let weights = tensors.floats(name(name(front, at_layer, part).as_str(), None, ".weight").as_str(), hidden, hidden)?;
+            let bias = tensors.floats(name(name(front, at_layer, part).as_str(), None, ".bias").as_str(), hidden, 0)?;
+            made.matrix(weights.as_slice(), bias.as_slice(), hidden, hidden);
+        }
+        made.floats.extend_from_slice(tensors.floats(name(front, at_layer, "attention.output.LayerNorm.weight").as_str(), hidden, 0)?.as_slice());
+        made.floats.extend_from_slice(tensors.floats(name(front, at_layer, "attention.output.LayerNorm.bias").as_str(), hidden, 0)?.as_slice());
+        let weights = tensors.floats(name(front, at_layer, "intermediate.dense.weight").as_str(), inner, hidden)?;
+        let bias = tensors.floats(name(front, at_layer, "intermediate.dense.bias").as_str(), inner, 0)?;
+        made.matrix(weights.as_slice(), bias.as_slice(), hidden, inner);
+        let weights = tensors.floats(name(front, at_layer, "output.dense.weight").as_str(), hidden, inner)?;
+        let bias = tensors.floats(name(front, at_layer, "output.dense.bias").as_str(), hidden, 0)?;
+        made.matrix(weights.as_slice(), bias.as_slice(), inner, hidden);
+        made.floats.extend_from_slice(tensors.floats(name(front, at_layer, "output.LayerNorm.weight").as_str(), hidden, 0)?.as_slice());
+        made.floats.extend_from_slice(tensors.floats(name(front, at_layer, "output.LayerNorm.bias").as_str(), hidden, 0)?.as_slice());
+    }
+    let whole = made.floats.len().saturating_add(7) / 8 * 8;
+    made.floats.resize(whole, 0.0f32);
+    match Model::new(shape, made.floats, made.small) {
+        Ok(model) => Ok(model),
+        Err(damage) => Err(Unfit::Model(damage)),
+    }
+}

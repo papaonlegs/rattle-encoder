@@ -1,0 +1,36 @@
+== A small cloud server: DigitalOcean, 2 vCPU (Broadwell 2.3 GHz, AVX2 but no AVX-512), shared; load average 2.5 to 2.8 (4.4 over five minutes); every run at nice 19. 2026-12-25T01:44Z
+== TaylorAI/bge-micro-v2, revision 3edf6d7de0faa426b09780416fe61009f26ae589 (MIT), converted by tools/convert on a throwaway box and fetched from it:
+==   bge-micro-v2.8   18041920 bytes, sha256 a37af199bf011449e8239f92ce567d0ec931ed086615c295ee438a4de400a8dc
+==   bge-micro-v2.32  68964928 bytes, sha256 e4902b11cf2687fb9c21ea5a2cd2fa065f91d6081e6ca74f70dbe0c97abf382b
+==   vocabulary: 30522 lines, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+== None of these files is in the repository.
+
+-- Against the golden file: five made-up sentences, piece numbers and full-precision vectors from the makers' code.
+splitter: vocabulary of 30522 read in 6987 us; 5 texts gave 88 numbers in 88 us, writing them out included
+piece numbers: 5 of 5 texts the same as the golden ones (with [CLS] and [SEP] around them); 8, 20, 38, 6, 16 pieces
+bge-micro-v2.32: read and checked in 357737 us; pieces:microseconds 8:6101 20:16016 38:30508 6:6701 16:9702 |    VmHWM: 70184 kB
+   against the golden vectors: lowest cosine 1.0000000, largest difference of a number 5.7e-07; packed to 8 bits: lowest cosine 0.999931
+bge-micro-v2.8: read and checked in 39301 us; pieces:microseconds 8:10050 20:27503 38:35852 6:3851 16:8654 |    VmHWM: 20616 kB
+   against the golden vectors: lowest cosine 0.9997763, largest difference of a number 0.0037; packed to 8 bits: lowest cosine 0.999718
+
+-- cases load bge-micro-v2.8, three times, each a whole process under /usr/bin/time
+read and checked in 33668 us; a pass of 6 pieces in 8472 us; 3 layers, 8-bit, Mean, check 29aa4591
+   VmHWM: 19264 kB    whole process: 0.04 s wall, 0.01 s user, 0.01 s sys, 19200 KB peak
+read and checked in 27110 us; a pass of 6 pieces in 3256 us; 3 layers, 8-bit, Mean, check 29aa4591
+   VmHWM: 19264 kB    whole process: 0.04 s wall, 0.00 s user, 0.02 s sys, 19200 KB peak
+read and checked in 23006 us; a pass of 6 pieces in 4718 us; 3 layers, 8-bit, Mean, check 29aa4591
+   VmHWM: 19268 kB    whole process: 0.03 s wall, 0.00 s user, 0.02 s sys, 19200 KB peak
+the sum of 18041920 bytes in 3979 us (best of 7, 5a63e23760464683)
+(the same check word 29aa4591 as on the box)
+
+-- cases embed with texts of 10, 64 and 128 pieces, three of each; 8-bit twice, then 32-bit
+read and checked in 137380 us; pieces:microseconds 10:7596 64:76169 128:113518 10:8511 64:50422 128:105892 10:7867 64:55857 128:118257
+   VmHWM: 22480 kB
+read and checked in 54042 us; pieces:microseconds 10:9872 64:64890 128:159856 10:5467 64:68508 128:198171 10:35453 64:82350 128:136083
+   VmHWM: 22480 kB
+read and checked in 328402 us; pieces:microseconds 10:9578 64:78556 128:386275 10:32068 64:157267 128:287057 10:34205 64:93333 128:211304
+   VmHWM: 72076 kB
+
+-- the vocabulary, as rattle_wordpiece reads it
+flat   30522 lines: read in 1585 us, every piece looked up in 1165 us (best of 5, sum 2328904905)
+   VmHWM: 1800 kB

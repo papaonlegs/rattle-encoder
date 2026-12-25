@@ -1,0 +1,26 @@
+== What o3 and whole_program do for the speed: tests/cases built three ways, on made-up weights. DigitalOcean, 2 vCPU (Broadwell 2.3 GHz), shared, 2026-12-25.
+== whole_program alone isn't allowed: "`whole_program` needs `o3`". o3 alone was timed twice in each of the two rounds.
+o3 and whole_program: 16 pieces, 3 layers, 8-bit: best 8101 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 10249 us, check 25951fac
+16 x 384 -> 384: one product at a time 4109 us; linear 32-bit 161 us, 14633 million multiply-adds a second; 8-bit 214 us, 10983 million
+one question against 20,000 stored rows of 384: scores 1385 us, cosines 1782 us (best of 9, check 1427175)
+o3 alone: 16 pieces, 3 layers, 8-bit: best 8033 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 9557 us, check 25951fac
+16 x 384 -> 384: one product at a time 3647 us; linear 32-bit 142 us, 16528 million multiply-adds a second; 8-bit 174 us, 13551 million
+one question against 20,000 stored rows of 384: scores 1389 us, cosines 1670 us (best of 9, check 1427175)
+o3 alone: 16 pieces, 3 layers, 8-bit: best 7119 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 13984 us, check 25951fac
+16 x 384 -> 384: one product at a time 4887 us; linear 32-bit 257 us, 9153 million multiply-adds a second; 8-bit 252 us, 9334 million
+one question against 20,000 stored rows of 384: scores 1553 us, cosines 1998 us (best of 9, check 1427175)
+neither: 16 pieces, 3 layers, 8-bit: best 101588 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 17287 us, check 25951fac
+16 x 384 -> 384: one product at a time 4640 us; linear 32-bit 249 us, 9469 million multiply-adds a second; 8-bit 2821 us, 836 million
+one question against 20,000 stored rows of 384: scores 7934 us, cosines 17277 us (best of 9, check 1427175)
+o3 and whole_program: 16 pieces, 3 layers, 8-bit: best 8614 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 11623 us, check 25951fac
+16 x 384 -> 384: one product at a time 3451 us; linear 32-bit 140 us, 16835 million multiply-adds a second; 8-bit 151 us, 15588 million
+one question against 20,000 stored rows of 384: scores 1266 us, cosines 1554 us (best of 9, check 1427175)
+o3 alone: 16 pieces, 3 layers, 8-bit: best 9348 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 12052 us, check 25951fac
+16 x 384 -> 384: one product at a time 3750 us; linear 32-bit 160 us, 14659 million multiply-adds a second; 8-bit 207 us, 11361 million
+one question against 20,000 stored rows of 384: scores 1231 us, cosines 1589 us (best of 9, check 1427175)
+o3 alone: 16 pieces, 3 layers, 8-bit: best 6312 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 8572 us, check 25951fac
+16 x 384 -> 384: one product at a time 3428 us; linear 32-bit 151 us, 15569 million multiply-adds a second; 8-bit 151 us, 15543 million
+one question against 20,000 stored rows of 384: scores 1093 us, cosines 1481 us (best of 9, check 1427175)
+neither: 16 pieces, 3 layers, 8-bit: best 95949 us, check b067c69c | 16 pieces, 3 layers, 32-bit: best 11528 us, check 25951fac
+16 x 384 -> 384: one product at a time 3600 us; linear 32-bit 189 us, 12460 million multiply-adds a second; 8-bit 2564 us, 920 million
+one question against 20,000 stored rows of 384: scores 6603 us, cosines 13773 us (best of 9, check 1427175)

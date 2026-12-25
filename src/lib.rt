@@ -1,0 +1,26 @@
+//! A BERT-class sentence encoder: the numbers of word pieces in, a vector of
+//! length 1 out, or one of zeros where there is nothing to say.
+//!
+//! For the small models of 384 numbers and 3 to 12 layers. `file::read` gives
+//! a `Model` from our flat file, `Model::encode` the vector of a text,
+//! `scores::pack` its 8-bit form, and `scores::cosines` how close it is to
+//! each of many stored ones. `safetensors::convert` makes a model of the
+//! published file, with 32-bit weights or with 8-bit ones.
+//!
+//! Plain Rattle on 8 floats at a time, built for x86-64-v3 like every Rattle
+//! program. Only `file::read` does IO.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+pub mod file;
+pub mod inner;
+pub mod kernels;
+pub mod model;
+pub mod safetensors;
+pub mod scores;
+
+pub use file::{Loader, Unread, from_bytes, read, to_bytes};
+pub use model::{Damage, Model, Pooling, Shape, made_up};
+pub use safetensors::{Tensors, Unfit, convert, half};
+pub use scores::{cosines, pack, scores};

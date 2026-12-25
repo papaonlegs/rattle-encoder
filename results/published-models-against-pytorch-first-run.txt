@@ -1,0 +1,69 @@
+model name	: DO-Regular
+2
+== sentence-transformers/all-MiniLM-L6-v2 revision 1110a243fdf4706b3f48f1d95db1a4f5529b4d41 licence apache-2.0
+   model.safetensors: 90868376 bytes, sha256 53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db
+   vocab.txt: 231508 bytes, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+   config.json: 612 bytes, sha256 953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41
+   pooling says: mean True, first row False; modules ['Transformer', 'Pooling', 'Normalize']
+   hidden 384, heads 12, inner 1536, layers 6, vocabulary 30522, positions 512, gelu
+   43 made-up texts of 2 to 256 pieces
+-- 32-bit: converted in 0.50 s: 6 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 90258496 bytes
+   read and checked in 129427 us; a pass of 6 pieces in 6825 us; 6 layers, 32-bit, Mean, check d8d601be
+      VmHWM:	   89724 kB
+      VmRSS:	   89724 kB
+   against PyTorch: lowest cosine 1.000000 (text 41, 3 pieces), mean 1.000000, largest difference of a number 3.6e-07
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999850, mean 0.999967
+   ok   every text at 0.999999 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0030 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 40
+   10 pieces: 8812 us; PyTorch on one thread 12187 us
+   50 pieces: 38929 us; PyTorch on one thread 31341 us
+   256 pieces: 203321 us; PyTorch on one thread 129404 us
+      VmHWM:	   96540 kB
+      VmRSS:	   96540 kB
+-- 8-bit: converted in 0.32 s: 6 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 23451712 bytes
+   read and checked in 23196 us; a pass of 6 pieces in 4633 us; 6 layers, 8-bit, Mean, check 2b09ba09
+      VmHWM:	   24612 kB
+      VmRSS:	   24612 kB
+   against PyTorch: lowest cosine 0.996307 (text 39, 2 pieces), mean 0.999331, largest difference of a number 0.023
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.996009, mean 0.999289
+   ok   every text at 0.99 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0099 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 30
+   10 pieces: 6884 us; PyTorch on one thread 12187 us
+   50 pieces: 34502 us; PyTorch on one thread 31341 us
+   256 pieces: 209171 us; PyTorch on one thread 129404 us
+      VmHWM:	   31136 kB
+      VmRSS:	   31136 kB
+== BAAI/bge-small-en-v1.5 revision 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a licence mit
+   model.safetensors: 133466304 bytes, sha256 3c9f31665447c8911517620762200d2245a2518d6e7208acc78cd9db317e21ad
+   vocab.txt: 231508 bytes, sha256 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+   config.json: 743 bytes, sha256 094f8e891b932f2000c92cfc663bac4c62069f5d8af5b5278c4306aef3084750
+   pooling says: mean False, first row True; modules ['Transformer', 'Pooling', 'Normalize']
+   hidden 384, heads 12, inner 1536, layers 12, vocabulary 30522, positions 512, gelu
+   43 made-up texts of 2 to 256 pieces
+-- 32-bit: converted in 0.81 s: 12 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 132845632 bytes
+   read and checked in 185499 us; a pass of 6 pieces in 14065 us; 12 layers, 32-bit, First, check f45d91a3
+      VmHWM:	  131332 kB
+      VmRSS:	  131332 kB
+   against PyTorch: lowest cosine 1.000000 (text 39, 2 pieces), mean 1.000000, largest difference of a number 3e-07
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999804, mean 0.999884
+   ok   every text at 0.999999 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0035 off; the nearest text is the same for 42 of 43, the nearest five in the same order for 35
+   10 pieces: 17627 us; PyTorch on one thread 23848 us
+   50 pieces: 84829 us; PyTorch on one thread 58628 us
+   256 pieces: 422100 us; PyTorch on one thread 223571 us
+      VmHWM:	  137848 kB
+      VmRSS:	  137848 kB
+-- 8-bit: converted in 0.47 s: 12 layers, 384 wide, 12 heads, 1536 inside, 30522 words, 512 places; 34271296 bytes
+   read and checked in 33192 us; a pass of 6 pieces in 9612 us; 12 layers, 8-bit, First, check 7b274ca4
+      VmHWM:	   35176 kB
+      VmRSS:	   35176 kB
+   against PyTorch: lowest cosine 0.999334 (text 42, 28 pieces), mean 0.999783, largest difference of a number 0.0074
+   its vectors packed to 8 bits, against PyTorch: lowest cosine 0.999185, mean 0.999663
+   ok   every text at 0.99 or better: 43 of 43 are
+   text against text, from the packed vectors: a cosine is at most 0.0072 off; the nearest text is the same for 43 of 43, the nearest five in the same order for 33
+   10 pieces: 14101 us; PyTorch on one thread 23848 us
+   50 pieces: 67339 us; PyTorch on one thread 58628 us
+   256 pieces: 413212 us; PyTorch on one thread 223571 us
+      VmHWM:	   41976 kB
+      VmRSS:	   41976 kB
+0 failed

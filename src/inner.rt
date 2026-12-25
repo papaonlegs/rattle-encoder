@@ -1,0 +1,99 @@
+//! The inner loops. Each is proved to end and to read and write only inside
+//! its slices, so the loads have no test at run time: the proof is what allows
+//! that. What is proved is safety, not the sums' values: a float may be a NaN.
+
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+
+/// The sum of `a[i] * b[i]` over the first `n`, in 32 bits, wrapping. The
+/// compiler turns the loop into `vpmaddwd` on 16 pairs at a time.
+#[total]
+pub fn dot_small(a: &[i8], b: &[i16], n: usize) -> i32
+    requires { (n ≤ length a.now) × (n ≤ length b.now) }
+{
+    let mut sum: i32 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        sum = sum.wrapping_add(i32::from(a[i]).wrapping_mul(i32::from(b[i])));
+        i += 1;
+    }
+    sum
+}
+
+/// The sum of `a[i] * b[i]` over the first `n` floats.
+#[total]
+pub fn dot(a: &[f32], b: &[f32], n: usize) -> f32
+    requires { (n ≤ length a.now) × (n ≤ length b.now) }
+{
+    let zero = f32x8::splat(0.0f32);
+    let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+    let mut i: usize = 0;
+    'wide: while n - i >= 32 {
+        unsafe {
+            s0 = f32x8::from_slice_unchecked(&a[i..]).mul_add(f32x8::from_slice_unchecked(&b[i..]), s0);
+            s1 = f32x8::from_slice_unchecked(&a[i + 8..]).mul_add(f32x8::from_slice_unchecked(&b[i + 8..]), s1);
+            s2 = f32x8::from_slice_unchecked(&a[i + 16..]).mul_add(f32x8::from_slice_unchecked(&b[i + 16..]), s2);
+            s3 = f32x8::from_slice_unchecked(&a[i + 24..]).mul_add(f32x8::from_slice_unchecked(&b[i + 24..]), s3);
+        }
+        i += 32;
+    }
+    let mut last: f32 = 0.0f32;
+    'rest: while i < n {
+        last = a[i].mul_add(b[i], last);
+        i += 1;
+    }
+    ((s0 + s1) + (s2 + s3)).reduce_sum().mul_add(1.0f32, last)
+}
+
+/// `y[j] += by[0] * w0[j] + by[1] * w1[j] + by[2] * w2[j] + by[3] * w3[j]`
+/// for the first `n`. Nothing is summed across lanes, so there is no
+/// reduction, and the sums of different `j` don't wait for each other.
+#[total]
+pub fn add_four(y: &mut [f32], w0: &[f32], w1: &[f32], w2: &[f32], w3: &[f32], by: [f32; 4], n: usize)
+    requires {
+        (n ≤ length y.old) × (n ≤ length w0.now) × (n ≤ length w1.now) × (n ≤ length w2.now)
+        × (n ≤ length w3.now)
+    }
+    ensures { length y.new ≡ length y.old }
+{
+    let [c0, c1, c2, c3] = by;
+    let (v0, v1, v2, v3) = (f32x8::splat(c0), f32x8::splat(c1), f32x8::splat(c2), f32x8::splat(c3));
+    let mut j: usize = 0;
+    'wide: while n - j >= 8 {
+        unsafe {
+            let mut sum = f32x8::from_slice_unchecked(&y[j..]);
+            sum = f32x8::from_slice_unchecked(&w0[j..]).mul_add(v0, sum);
+            sum = f32x8::from_slice_unchecked(&w1[j..]).mul_add(v1, sum);
+            sum = f32x8::from_slice_unchecked(&w2[j..]).mul_add(v2, sum);
+            sum = f32x8::from_slice_unchecked(&w3[j..]).mul_add(v3, sum);
+            sum.copy_to_slice_unchecked(&mut y[j..]);
+        }
+        j += 8;
+    }
+    'rest: while j < n {
+        let mut sum = y[j];
+        sum = w0[j].mul_add(c0, sum);
+        sum = w1[j].mul_add(c1, sum);
+        sum = w2[j].mul_add(c2, sum);
+        sum = w3[j].mul_add(c3, sum);
+        y[j] = sum;
+        j += 1;
+    }
+}
+
+/// The sum of `a[i] * b[i]` over the first `n`, in 32 bits. It can't
+/// overflow: a product is at most 16,384 either way and `n` at most 65,536,
+/// so the sum stays within 2^30. The loop's invariant says so, and the plain
+/// `+` and `*` would not build without it.
+#[total]
+pub fn dot_bytes(a: &[i8], b: &[i8], n: usize) -> i32
+    requires { (n ≤ length a.now) × (n ≤ length b.now) × (n ≤ 65536) }
+{
+    let mut sum: i32 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        sum = sum + i32::from(a[i]) * i32::from(b[i]);
+        i += 1;
+    }
+    sum
+}

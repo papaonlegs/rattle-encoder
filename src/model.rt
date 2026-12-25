@@ -1,0 +1,557 @@
+//! The model: where its weights are, and a pass through its layers.
+
+use std::simd::prelude::*;
+use std::vec::Vec;
+
+use crate::kernels::{Scratch, add_scaled, at, dot, gelu, inverse_root, layer_norm, linear, linear_small, mix, normalise, part, put, scale, softmax, store, within};
+
+/// Why bytes are not a model.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Damage {
+    /// Shorter than a head, or not this format.
+    NotAModel,
+    /// A version that this code doesn't read.
+    Version,
+    /// The head's own sum is wrong, or its sizes are ones that no model has.
+    Shape,
+    /// The length isn't what the sizes need.
+    Length,
+    /// The bytes aren't the ones that were written.
+    Sum,
+    /// A float that is infinite or not a number.
+    Number,
+}
+
+/// What the sentence's vector is made of.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pooling {
+    /// The mean of the last layer's rows (all-MiniLM-L6-v2).
+    Mean,
+    /// The last layer's first row, that of `[CLS]` (bge-small-en-v1.5).
+    First,
+}
+
+/// The sizes of a model, and its kind.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shape {
+    /// The width of a row. A multiple of 8, up to 8192.
+    pub hidden: usize,
+    /// Heads of attention. They divide `hidden`.
+    pub heads: usize,
+    /// The width inside the feed-forward part. A multiple of 8, up to 8192.
+    pub inner: usize,
+    pub layers: usize,
+    pub vocabulary: usize,
+    /// The longest input, in pieces.
+    pub positions: usize,
+    /// Whether the matrices and the word table are 8-bit numbers with a step for each row.
+    pub small: bool,
+    pub pooling: Pooling,
+}
+
+/// The most that the weights of a model may take, in its file and as a model
+/// in memory: 2 GiB. (`convert` holds more than the model while it runs.) bge-large-en-v1.5 in 32 bits, far larger than what this library is meant
+/// for, takes 1.3 GB. Without a limit, a file that claims to be long and holds
+/// nothing (a sparse one) could have any amount of memory reserved.
+pub const MAX_BYTES: u64 = 1 << 31;
+
+impl Shape {
+    /// Whether a model can have these sizes. Its weights may take `MAX_BYTES`.
+    #[total]
+    pub fn fits(&self) -> bool {
+        self.hidden >= 8
+            && self.hidden <= 8192
+            && self.hidden % 8 == 0
+            && self.inner >= 8
+            && self.inner <= 8192
+            && self.inner % 8 == 0
+            && self.heads >= 1
+            && self.heads <= 64
+            && self.hidden.checked_rem(self.heads) == Some(0)
+            && self.layers >= 1
+            && self.layers <= 64
+            && self.vocabulary >= 1
+            && self.vocabulary <= (1usize << 20)
+            && self.positions >= 1
+            && self.positions <= 8192
+            && plan(self).bytes() <= MAX_BYTES
+    }
+}
+
+/// Where a matrix is: its weights (in the floats, or in the 8-bit numbers),
+/// the steps of its rows (8-bit only), and its bias.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Matrix {
+    pub n_in: usize,
+    pub n_out: usize,
+    pub weights: usize,
+    pub steps: usize,
+    pub bias: usize,
+}
+
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Norm {
+    pub gain: usize,
+    pub shift: usize,
+}
+
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Layer {
+    pub query: Matrix,
+    pub key: Matrix,
+    pub value: Matrix,
+    pub output: Matrix,
+    pub after_attention: Norm,
+    pub up: Matrix,
+    pub down: Matrix,
+    pub after_forward: Norm,
+}
+
+/// Where every part of a model starts in its two lists. The order here is the
+/// order in the file.
+#[derive(Drop, Clone, Debug)]
+pub struct Plan {
+    /// The word table: floats, or 8-bit numbers with `word_steps`.
+    pub words: usize,
+    pub word_steps: usize,
+    pub places: usize,
+    pub first: Norm,
+    pub layers: Vec<Layer>,
+    /// How many floats there are in all, filled up to a multiple of 8.
+    pub floats: usize,
+    /// How many 8-bit numbers.
+    pub small: usize,
+}
+
+impl Plan {
+    /// How many bytes the two lists take.
+    #[total]
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.floats as u64).saturating_mul(4).saturating_add(self.small as u64)
+    }
+}
+
+/// Counts out places in the two lists.
+#[derive(Drop)]
+struct Counter {
+    floats: usize,
+    small: usize,
+    is_small: bool,
+}
+
+impl Counter {
+    #[total]
+    fn floats(&mut self, count: usize) -> usize {
+        let at = self.floats;
+        self.floats = at.saturating_add(count);
+        at
+    }
+
+    #[total]
+    fn matrix(&mut self, n_in: usize, n_out: usize) -> Matrix {
+        let cells = n_in.saturating_mul(n_out);
+        if self.is_small {
+            let weights = self.small;
+            self.small = weights.saturating_add(cells);
+            let steps = self.floats(n_out);
+            Matrix { n_in, n_out, weights, steps, bias: self.floats(n_out) }
+        } else {
+            let weights = self.floats(cells);
+            Matrix { n_in, n_out, weights, steps: 0, bias: self.floats(n_out) }
+        }
+    }
+
+    #[total]
+    fn norm(&mut self, width: usize) -> Norm {
+        let gain = self.floats(width);
+        Norm { gain, shift: self.floats(width) }
+    }
+}
+
+/// The plan of a model of that shape.
+#[total]
+pub fn plan(shape: &Shape) -> Plan {
+    let h = shape.hidden;
+    let mut counter = Counter { floats: 0, small: 0, is_small: shape.small };
+    let table = shape.vocabulary.saturating_mul(h);
+    let (words, word_steps) = if shape.small {
+        counter.small = table;
+        (0, counter.floats(shape.vocabulary))
+    } else {
+        (counter.floats(table), 0)
+    };
+    let places = counter.floats(shape.positions.saturating_mul(h));
+    let first = counter.norm(h);
+    let mut layers: Vec<Layer> = Vec::new();
+    for _ in 0..shape.layers.min(64) {
+        let query = counter.matrix(h, h);
+        let key = counter.matrix(h, h);
+        let value = counter.matrix(h, h);
+        let output = counter.matrix(h, h);
+        let after_attention = counter.norm(h);
+        let up = counter.matrix(h, shape.inner);
+        let down = counter.matrix(shape.inner, h);
+        let after_forward = counter.norm(h);
+        layers.push(Layer { query, key, value, output, after_attention, up, down, after_forward });
+    }
+    let floats = counter.floats.saturating_add(7) / 8 * 8;
+    Plan { words, word_steps, places, first, layers, floats, small: counter.small }
+}
+
+/// A model: its shape, its plan, and its weights in two lists.
+#[derive(Drop)]
+pub struct Model {
+    shape: Shape,
+    plan: Plan,
+    floats: Vec<f32>,
+    small: Vec<i8>,
+}
+
+/// The rows of a pass, before and after each layer norm, what each matrix gives
+/// and what attention gives may hold no number larger than this either way. A
+/// trained model's stay far below. Up to it no sum of squares in `layer_norm`
+/// can overflow, and no score of attention, which is why those aren't looked at:
+/// they stay within 1e32.
+const MOST: f32 = 1.0e15f32;
+
+/// What a pass keeps between its steps.
+#[derive(Drop)]
+struct Work {
+    small: Scratch,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+#[total]
+fn zeros(count: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    out.resize(count, 0.0f32);
+    out
+}
+
+impl Model {
+    /// A model of weights in the order of `plan`. `Shape` if no model has such
+    /// sizes, `Length` if the lists aren't as long as the plan says, `Number`
+    /// if a float is infinite or no number.
+    #[total]
+    pub fn new(shape: Shape, floats: Vec<f32>, small: Vec<i8>) -> Result<Model, Damage> {
+        if !shape.fits() {
+            return Err(Damage::Shape);
+        }
+        let plan = plan(&shape);
+        if floats.len() != plan.floats || small.len() != plan.small {
+            return Err(Damage::Length);
+        }
+        if !within(floats.as_slice(), f32::MAX) {
+            return Err(Damage::Number);
+        }
+        Ok(Model { shape, plan, floats, small })
+    }
+
+    #[total]
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// The floats and the 8-bit numbers, in the order of the plan.
+    #[total]
+    pub fn weights(&self) -> (&[f32], &[i8]) {
+        (self.floats.as_slice(), self.small.as_slice())
+    }
+
+    /// Puts `x` through a matrix. False if a number of `out` is beyond `MOST`,
+    /// which must be seen here: the 8-bit kernel would make a 0 of one that is
+    /// no number.
+    #[total]
+    fn apply(&self, with: &Matrix, x: &[f32], rows: usize, out: &mut [f32], work: &mut Work) -> bool {
+        let floats = self.floats.as_slice();
+        let bias = part(floats, with.bias, with.n_out);
+        let cells = with.n_in.saturating_mul(with.n_out);
+        if self.shape.small {
+            let weights: &[i8] = match self.small.get(with.weights..with.weights.saturating_add(cells)) {
+                Some(weights) => weights,
+                None => &[],
+            };
+            linear_small(x, rows, with.n_in, weights, part(floats, with.steps, with.n_out), bias, with.n_out, out, &mut work.small);
+        } else {
+            // 16 rows of output at a time measured best, at both widths.
+            linear(x, rows, with.n_in, part(floats, with.weights, cells), bias, with.n_out, out, 16);
+        }
+        within(out, MOST)
+    }
+
+    /// Layer norm of one row. False if a number is beyond `MOST`, before or after.
+    #[total]
+    fn norm(&self, row: &mut [f32], norm: &Norm) -> bool {
+        if !within(row, MOST) {
+            return false;
+        }
+        let h = self.shape.hidden;
+        let floats = self.floats.as_slice();
+        layer_norm(row, part(floats, norm.gain, h), part(floats, norm.shift, h));
+        within(row, MOST)
+    }
+
+    /// `x[t] = norm(x[t] + y[t])` for each row. False as in `norm`.
+    #[total]
+    fn add_and_norm(&self, x: &mut [f32], y: &[f32], rows: usize, norm: &Norm) -> bool {
+        let h = self.shape.hidden;
+        for t in 0..rows {
+            let start = t.wrapping_mul(h);
+            if let Some(row) = x.get_mut(start..start.wrapping_add(h)) {
+                add_scaled(row, part(y, start, h), 1.0f32);
+                if !self.norm(row, norm) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The first rows of a pass: word, place, and the first norm. A number
+    /// outside the vocabulary has no word: its row starts as zeros.
+    #[total]
+    fn embed(&self, ids: &[u32], rows: usize) -> Option<Vec<f32>> {
+        let h = self.shape.hidden;
+        let floats = self.floats.as_slice();
+        let mut x = zeros(rows.saturating_mul(h));
+        for place in 0..rows {
+            let id: usize = match ids.get(place) {
+                Some(id) => *id as usize,
+                None => 0,
+            };
+            let start = place.wrapping_mul(h);
+            let word = id.saturating_mul(h);
+            if let Some(row) = x.get_mut(start..start.wrapping_add(h)) {
+                if id >= self.shape.vocabulary {
+                    // Past the table lies another part of the model, which must not be read as a word.
+                } else if !self.shape.small {
+                    add_scaled(row, part(floats, self.plan.words.saturating_add(word), h), 1.0f32);
+                } else if let Some(from) = self.small.get(word..word.saturating_add(h)) {
+                    let by = f32x8::splat(at(floats, self.plan.word_steps.saturating_add(id)));
+                    for block in 0..h / 8 {
+                        let lane = block.wrapping_mul(8);
+                        let lanes = match from.get(lane..) {
+                            Some(rest) => i8x8::load_or(rest, i8x8::splat(0i8)),
+                            None => i8x8::splat(0i8),
+                        };
+                        store(row, lane, lanes.cast::<i32>().cast::<f32>() * by);
+                    }
+                }
+                add_scaled(row, part(floats, self.plan.places.saturating_add(start), h), 1.0f32);
+                if !self.norm(row, &self.plan.first) {
+                    return None;
+                }
+            }
+        }
+        Some(x)
+    }
+
+    /// The vector of a text whose pieces have the numbers `ids`: `hidden`
+    /// floats whose squares sum to 1.
+    ///
+    /// All of them are 0 where no such vector comes out:
+    ///
+    /// - `ids` is empty.
+    /// - The weights are so large that a number beyond 1e15, an infinite one or
+    ///   one that is no number is in a row before or after a layer norm, in what
+    ///   a matrix gives, or in what attention gives. Nothing else is looked at.
+    /// - The pooled row can't be brought to length 1: it is zeros, or shorter
+    ///   than about 1e-12, or so long that its squares overflow (about 1.8e19).
+    ///
+    /// `pack` keeps such a vector as zeros, and `cosines` gives it 0 with
+    /// everything.
+    ///
+    /// Pieces after the first `positions` are left out, a closing `[SEP]` among
+    /// them: a caller that wants to keep it cuts the text itself. A number
+    /// outside the vocabulary counts as a word of zeros.
+    #[total]
+    pub fn encode(&self, ids: &[u32]) -> Vec<f32> {
+        match self.pass(ids) {
+            Some(vector) => vector,
+            None => zeros(self.shape.hidden),
+        }
+    }
+
+    /// `encode`, or nothing if no vector of length 1 comes out.
+    #[total]
+    fn pass(&self, ids: &[u32]) -> Option<Vec<f32>> {
+        let shape = self.shape;
+        let h = shape.hidden;
+        let rows = ids.len().min(shape.positions);
+        let mut work = Work { small: Scratch::new(), keys: Vec::new(), values: Vec::new(), scores: Vec::new() };
+        let mut x = self.embed(ids, rows)?;
+        let cells = rows.saturating_mul(h);
+        let mut q = zeros(cells);
+        let mut k = zeros(cells);
+        let mut v = zeros(cells);
+        let mut mixed = zeros(cells);
+        let mut wide = zeros(rows.saturating_mul(shape.inner));
+        let width = h.checked_div(shape.heads).unwrap_or(1);
+        let by = inverse_root(width);
+        for layer in self.plan.layers.iter() {
+            if !self.apply(&layer.query, x.as_slice(), rows, q.as_mut_slice(), &mut work)
+                || !self.apply(&layer.key, x.as_slice(), rows, k.as_mut_slice(), &mut work)
+                || !self.apply(&layer.value, x.as_slice(), rows, v.as_mut_slice(), &mut work)
+            {
+                return None;
+            }
+            scale(q.as_mut_slice(), by);
+            attend(q.as_slice(), k.as_slice(), v.as_slice(), rows, h, shape.heads, &mut work, mixed.as_mut_slice());
+            if !within(mixed.as_slice(), MOST)
+                || !self.apply(&layer.output, mixed.as_slice(), rows, q.as_mut_slice(), &mut work)
+                || !self.add_and_norm(x.as_mut_slice(), q.as_slice(), rows, &layer.after_attention)
+                || !self.apply(&layer.up, x.as_slice(), rows, wide.as_mut_slice(), &mut work)
+            {
+                return None;
+            }
+            gelu(wide.as_mut_slice());
+            if !self.apply(&layer.down, wide.as_slice(), rows, q.as_mut_slice(), &mut work)
+                || !self.add_and_norm(x.as_mut_slice(), q.as_slice(), rows, &layer.after_forward)
+            {
+                return None;
+            }
+        }
+        let mut out = zeros(h);
+        let pooled = match shape.pooling {
+            Pooling::Mean => rows,
+            Pooling::First => rows.min(1),
+        };
+        for t in 0..pooled {
+            add_scaled(out.as_mut_slice(), part(x.as_slice(), t.wrapping_mul(h), h), 1.0f32);
+        }
+        normalise(out.as_mut_slice());
+        // Its length is 1 unless there was no row, or one too long or too short to divide by.
+        let squares = dot(out.as_slice(), out.as_slice());
+        if squares > 0.999f32 && squares < 1.001f32 { Some(out) } else { None }
+    }
+}
+
+/// Attention over all heads: `out[i] = sum over j of softmax(q[i] · k[j]) * v[j]`,
+/// within each head's columns. `q` is already divided by the root of a head's
+/// width. Each head's keys and values are turned on their side first, so that
+/// both sums run along the sentence.
+#[total]
+fn attend(q: &[f32], k: &[f32], v: &[f32], rows: usize, h: usize, heads: usize, work: &mut Work, out: &mut [f32]) {
+    let width = h.checked_div(heads).unwrap_or(0);
+    let cells = width.saturating_mul(rows);
+    work.keys.clear();
+    work.keys.resize(cells, 0.0f32);
+    work.values.clear();
+    work.values.resize(cells, 0.0f32);
+    work.scores.clear();
+    work.scores.resize(rows, 0.0f32);
+    for head in 0..heads {
+        let column = head.wrapping_mul(width);
+        for j in 0..rows {
+            let from = j.wrapping_mul(h).wrapping_add(column);
+            for c in 0..width {
+                let to = c.wrapping_mul(rows).wrapping_add(j);
+                put(work.keys.as_mut_slice(), to, at(k, from.wrapping_add(c)));
+                put(work.values.as_mut_slice(), to, at(v, from.wrapping_add(c)));
+            }
+        }
+        for i in 0..rows {
+            let start = i.wrapping_mul(h).wrapping_add(column);
+            let mine = part(q, start, width);
+            work.scores.as_mut_slice().fill(0.0f32);
+            for four in 0..width.saturating_add(3) / 4 {
+                mix(work.scores.as_mut_slice(), work.keys.as_slice(), rows, four.wrapping_mul(4), mine);
+            }
+            softmax(work.scores.as_mut_slice());
+            for c in 0..width {
+                let sum = dot(work.scores.as_slice(), part(work.values.as_slice(), c.wrapping_mul(rows), rows));
+                put(out, start.wrapping_add(c), sum);
+            }
+        }
+    }
+}
+
+/// A fixed stream of numbers (xorshift64*), for made-up weights.
+#[derive(Drop)]
+pub struct Dice {
+    pub state: u64,
+}
+
+impl Dice {
+    #[total]
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// `count` floats, evenly within `-size..size`.
+    #[total]
+    pub fn floats(&mut self, count: usize, size: f32) -> Vec<f32> {
+        let mut out: Vec<f32> = Vec::with_capacity(count.saturating_add(8));
+        let by = f32x8::splat(size) * f32x8::splat(1.1920929e-7f32);
+        let middle = f32x8::splat(8388608.0f32);
+        for _ in 0..count.saturating_add(7) / 8 {
+            let mut raw = [0u64; 8];
+            for slot in raw.iter_mut() {
+                *slot = self.next();
+            }
+            let lanes = (u64x8::from_array(raw) >> u64x8::splat(40)).cast::<f32>();
+            out.extend_from_slice(&((lanes - middle) * by).to_array());
+        }
+        out.truncate(count);
+        out
+    }
+
+    /// `count` 8-bit numbers, none of them -128.
+    #[total]
+    pub fn bytes(&mut self, count: usize) -> Vec<i8> {
+        let mut out: Vec<i8> = Vec::with_capacity(count.saturating_add(8));
+        let lowest = i8x8::splat(i8::MIN);
+        for _ in 0..count.saturating_add(7) / 8 {
+            let small = u8x8::from_array(self.next().to_le_bytes()).cast_signed();
+            let kept = small.simd_eq(lowest).select(i8x8::splat(0i8), small);
+            out.extend_from_slice(&kept.to_array());
+        }
+        out.truncate(count);
+        out
+    }
+}
+
+#[total]
+fn fill(floats: &mut [f32], from: usize, count: usize, with: f32) {
+    if let Some(inside) = floats.get_mut(from..from.saturating_add(count)) {
+        inside.fill(with);
+    }
+}
+
+/// A model of that shape with weights from a fixed stream of numbers, for
+/// tests and for timing. It says nothing about any text.
+#[total]
+pub fn made_up(shape: Shape, seed: u64) -> Result<Model, Damage> {
+    if !shape.fits() {
+        return Err(Damage::Shape);
+    }
+    let plan = plan(&shape);
+    let mut dice = Dice { state: seed | 1 };
+    let mut floats = dice.floats(plan.floats, 0.05f32);
+    let small = dice.bytes(plan.small);
+    let h = shape.hidden;
+    fill(floats.as_mut_slice(), plan.first.gain, h, 1.0f32);
+    fill(floats.as_mut_slice(), plan.first.shift, h, 0.0f32);
+    if shape.small {
+        fill(floats.as_mut_slice(), plan.word_steps, shape.vocabulary, 0.0005f32);
+    }
+    for layer in plan.layers.iter() {
+        for norm in [layer.after_attention, layer.after_forward].iter() {
+            fill(floats.as_mut_slice(), norm.gain, h, 1.0f32);
+            fill(floats.as_mut_slice(), norm.shift, h, 0.0f32);
+        }
+        if shape.small {
+            for matrix in [layer.query, layer.key, layer.value, layer.output, layer.up, layer.down].iter() {
+                fill(floats.as_mut_slice(), matrix.steps, matrix.n_out, 0.0004f32);
+            }
+        }
+    }
+    Model::new(shape, floats, small)
+}
