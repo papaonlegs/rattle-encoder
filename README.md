@@ -294,7 +294,7 @@ for example with `--override_module=rattle=/path/to/rattle/rattle` or a
 `local_path_override` in your root module, and include the registry:
 
 ```
-common --registry=https://rattle-registry-261221.web.app
+common --registry=https://rattle.onle.gs
 common --registry=https://bcr.bazel.build
 ```
 
